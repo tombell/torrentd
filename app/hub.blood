@@ -9,14 +9,32 @@ pub struct Content {
 
 /// Slow disk work. The engine never has more than a torrent's unfinished-piece limit queued.
 pub enum DiskJob {
-    /// Finds what's already on disk, trusting saved state where the files haven't changed since.
-    Scan { id: u64, content: Shared<Content> }
+    /// Finds what's already on disk. Unless `fresh`, saved state is trusted where the files haven't
+    /// changed since.
+    Scan { id: u64, content: Shared<Content>, fresh: bool }
     /// Checks a finished piece and stores it if it's good.
     Store { id: u64, content: Shared<Content>, piece: u64, data: std.bytes.Bytes }
     /// Reads a block for the peer on connection `slot`, `gen`.
     Read { id: u64, content: Shared<Content>, slot: u64, gen: u32, ask: wire.Request }
     /// Saves what a restart needs.
     Save { id: u64, content: Shared<Content>, held: storage.Bitfield, uploaded: u64, downloaded: u64 }
+    /// Forgets a torrent that's being removed, and with `delete` its files too.
+    Forget { id: u64, content: Shared<Content>, delete: bool }
+}
+
+/// What the web server asks of the engine. One for an unknown torrent does nothing.
+pub enum Command {
+    /// `urls` are the trackers it may use.
+    Add { content: Content, urls: Vec<str>, paused: bool }
+    /// Starts a paused torrent, and tries a failed one again.
+    Start { hash: [u8; 20] }
+    Pause { hash: [u8; 20] }
+    /// Hashes everything on disk again.
+    Recheck { hash: [u8; 20] }
+    Remove { hash: [u8; 20], delete: bool }
+    Limit { limits: Limits }
+    /// Answered in `Hub.answers`, with `ask` in it.
+    Describe { hash: [u8; 20], ask: u64 }
 }
 
 pub struct TrackerJob { pub id: u64, pub url: str, pub ask: tracker.Announce }
@@ -31,15 +49,61 @@ pub enum Done {
     /// `None` when the files no longer hold it.
     Read { id: u64, slot: u64, gen: u32, ask: wire.Request, data: Option<std.bytes.Bytes> }
     Saved { id: u64 }
+    Forgotten { id: u64 }
     DiskFailed { id: u64, why: str }
     Announced { id: u64, event: tracker.Event, reply: Result<tracker.Reply, str> }
+}
+
+/// The torrent a disk result is about, or `None` for a tracker's.
+pub fn Done.disk_torrent(d: Done) -> Option<u64> {
+    match d {
+        .Scanned { id, .. } => .Some(id),
+        .Stored { id, .. } => .Some(id),
+        .Rejected { id, .. } => .Some(id),
+        .Read { id, .. } => .Some(id),
+        .Saved { id } => .Some(id),
+        .Forgotten { id } => .Some(id),
+        .DiskFailed { id, .. } => .Some(id),
+        .Announced { .. } => .None,
+    }
+}
+
+@derive(std.Json)
+pub struct FileView { pub path: str, pub len: u64, pub done: u64 }
+
+@derive(std.Json)
+pub struct PeerView {
+    pub address: str
+    pub client: str
+    /// The share of the torrent it has, in percent.
+    pub has: u64
+    /// Bytes to and from it over the connection.
+    pub sent: u64
+    pub received: u64
+    pub incoming: bool
+}
+
+/// One torrent, closely.
+@derive(std.Json)
+pub struct Detail {
+    pub ask: u64
+    /// Whether the torrent exists. Nothing else is set when it doesn't.
+    pub found: bool = false
+    pub folder: str = ""
+    pub pieces: u64 = 0
+    pub piece_len: u64 = 0
+    pub held: u64 = 0
+    pub private: bool = false
+    pub trackers: Vec<str> = []
+    pub files: Vec<FileView> = []
+    pub peers: Vec<PeerView> = []
 }
 
 @derive(std.Eq, std.Json, std.Show)
 pub struct TorrentView {
     pub name: str
     pub hash: str
-    /// `checking`, `downloading`, `seeding`, `done` or `failed`.
+    /// `checking`, `downloading`, `seeding`, `paused`, `done`, `failed` or `removing`.
     pub state: str
     pub error: str
     pub total: u64
@@ -78,7 +142,9 @@ pub struct Hub {
     /// The folder for what must survive a restart.
     pub home: str
     pub stop: Atomic<bool>
-    pub adds: std.sync.Channel<Content>
+    pub commands: std.sync.Channel<Command>
+    /// Descriptions the web server asked for.
+    pub answers: std.sync.Channel<Detail>
     pub disk: std.sync.Channel<DiskJob>
     pub trackers: std.sync.Channel<TrackerJob>
     pub done: std.sync.Channel<Done>
@@ -92,7 +158,8 @@ pub fn Hub.new(move policy: Policy, limits: Limits, home: str) -> Hub {
         limits
         home: home.clone()
         stop: Atomic.new(false)
-        adds: std.sync.Channel.new(64)
+        commands: std.sync.Channel.unbounded()
+        answers: std.sync.Channel.unbounded()
         disk: std.sync.Channel.unbounded()
         trackers: std.sync.Channel.unbounded()
         done: std.sync.Channel.unbounded()
@@ -146,6 +213,15 @@ pub fn Hub.read(h: Hub) -> Snapshot {
     h.snapshot.with { mut s => s.clone() }
 }
 
+/// Gives the engine something to do.
+pub fn Hub.command(h: Hub, move c: Command) {
+    let _ = h.commands.try_send(move c)
+    h.wake()
+}
+
+/// The next description, or `None` after `within_ns` without one.
+pub fn Hub.answer(h: Hub, within_ns: u64) -> Option<Detail> { h.answers.recv_timeout(within_ns).ok() }
+
 /// Asks the engine to say goodbye to its trackers and finish. Workers outlive it, to carry that.
 pub fn Hub.stop_engine(h: Hub) {
     h.stop.store(true, std.sync.Ordering.Release)
@@ -164,14 +240,16 @@ pub fn DiskJob.release(move j: DiskJob) {
         .Store { content, .. } => Shared.release(move content),
         .Read { content, .. } => Shared.release(move content),
         .Save { content, .. } => Shared.release(move content),
+        .Forget { content, .. } => Shared.release(move content),
     }
 }
 
 pub fn Hub.release(move h: Hub) {
-    let Hub { policy, limits: _, home: _, stop, adds, disk, trackers, done, snapshot, waker } = move h
+    let Hub { policy, limits: _, home: _, stop, commands, answers, disk, trackers, done, snapshot, waker } = move h
     let _ = move policy
     let _ = Atomic.into_inner(move stop)
-    std.sync.Channel.release(move adds)
+    std.sync.Channel.release(move commands)
+    std.sync.Channel.release(move answers)
     std.sync.Channel.close_drain(move disk) { move j => DiskJob.release(move j) }
     std.sync.Channel.release(move trackers)
     std.sync.Channel.release(move done)

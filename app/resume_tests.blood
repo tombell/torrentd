@@ -25,9 +25,9 @@ test "pieces stored after the last save are still found, and totals come back" {
         defer std.test.TempDir.close_quiet(move dir)
         let c = sample(dir.path())?
         put(c, 0)?
-        save_resume(dir.path(), c, find_held(dir.path(), c)?.held, 11, 22)?
+        save_resume(dir.path(), c, find_held(dir.path(), c, false)?.held, 11, 22)?
         put(c, 2)?
-        let found = find_held(dir.path(), c)?
+        let found = find_held(dir.path(), c, false)?
         assert [i for i in 0..4 if found.held.get(i)] == [0, 2]
         assert found.uploaded == 11 && found.downloaded == 22
     }
@@ -39,13 +39,13 @@ test "a file changed since the save is checked again" {
         defer std.test.TempDir.close_quiet(move dir)
         let c = sample(dir.path())?
         for i in 0..4 { put(c, i)? }
-        save_resume(dir.path(), c, find_held(dir.path(), c)?.held, 0, 0)?
-        assert find_held(dir.path(), c)?.held.is_full()
+        save_resume(dir.path(), c, find_held(dir.path(), c, false)?.held, 0, 0)?
+        assert find_held(dir.path(), c, false)?.held.is_full()
         let bad: Vec<u8> = [9]
         storage.write(c.root, c.torrent, 1, 5, bad)?
-        assert find_held(dir.path(), c)?.held.count() == 3
+        assert find_held(dir.path(), c, false)?.held.count() == 3
         // Damaged state costs a check, nothing else.
         std.sys.Fs.write_atomic(resume_path(dir.path(), c), std.bytes.of_str("{\"held\":"))?
-        assert find_held(dir.path(), c)?.held.count() == 3
+        assert find_held(dir.path(), c, false)?.held.count() == 3
     }
 }

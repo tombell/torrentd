@@ -7,7 +7,6 @@ namespace torrentd
 /// The largest tracker reply accepted.
 const MAX_REPLY: u64 = 1_048_576
 const MAX_REDIRECTS: u64 = 3
-const FETCH_NS: u64 = 35_000_000_000
 /// How long to wait for a UDP tracker, and how many times to ask.
 const UDP_WAIT_NS: u64 = 5_000_000_000
 const UDP_TRIES: u64 = 3
@@ -43,8 +42,7 @@ priv fn resolve(policy: Policy, host: str) -> Vec<std.sys.IpAddr> needs { std.sy
 /// One GET without following redirects: the body, and where a redirect points.
 ///
 /// curl does it because many trackers only speak TLS 1.2 and `pkg/tls` only 1.3. The URL goes over
-/// stdin: a private tracker's holds a passkey, and any user can read a process's arguments.
-/// Cancelling the task kills curl.
+/// stdin, as a private tracker's holds a passkey.
 priv fn get(policy: Policy, url: str) -> (Vec<u8>, str) needs { std.sys.Process, std.sys.Dns } fails { tracker.Failed, std.sys.IoError } {
     let u = std.url.parse(url) ?? { fail tracker.Failed { why: "bad URL" } }
     if u.scheme != "http" && u.scheme != "https" { fail tracker.Failed { why: "not an HTTP URL" } }
@@ -54,22 +52,9 @@ priv fn get(policy: Policy, url: str) -> (Vec<u8>, str) needs { std.sys.Process,
     let quoted = curl_quote(u.href()) ?? { fail tracker.Failed { why: "bad URL" } }
     let pin = curl_quote("${u.host}:$port:${std.text.join(ips, ",")}") ?? { fail tracker.Failed { why: "bad URL" } }
     let argv: Vec<str> = ["/usr/bin/curl", "--disable", "--config", "-", "--silent", "--show-error", "--globoff", "--noproxy", "*", "--proto", "=http,https", "--connect-timeout", "10", "--max-time", "30", "--compressed", "--user-agent", "torrentd/0.0.1", "--write-out", "\n%{redirect_url}"]
-    let child = std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: false })?
-    let body = std.bytes.Bytes.new()
-    try {
-        child.write_all(std.bytes.of_str("url = $quoted\nresolve = $pin\n"))?
-        child.close_stdin()
-        while child.read_stdout_within(mut body, FETCH_NS)? > 0 {
-            if body.len() > MAX_REPLY { fail tracker.Failed { why: "reply too large" } }
-        }
-    } catch {
-        e => { std.sys.IoChild.abort(move child); fail e },
-    }
-    let end = std.sys.IoChild.close(move child)?
-    if end.status != std.sys.Exit.Code(0) {
-        fail tracker.Failed { why: end.stderr.split("\n")[0].trim() }
-    }
-    let raw = std.bytes.Bytes.into_vec(move body)
+    let ran = run_tool(argv, "url = $quoted\nresolve = $pin\n", MAX_REPLY)? ?? { fail tracker.Failed { why: "reply too large" } }
+    if !ran.ok { fail tracker.Failed { why: ran.why.clone() } }
+    let raw = ran.out.view_of().to_vec()
     let split = raw.len()
     while split > 0 && raw[split - 1] != '\n' { split -= 1 }
     let next = std.text.from_utf8_slice(raw.view_of()[split..raw.len()]) ?? ""

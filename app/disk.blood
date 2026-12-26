@@ -7,11 +7,11 @@ priv fn failed(id: u64, e: std.sys.IoError) -> Done { .DiskFailed { id, why: "${
 
 priv fn unsafe_file(id: u64, path: str) -> Done { .DiskFailed { id, why: "not a plain file or folder: $path" } }
 
-priv fn scan(hub: Hub, id: u64, c: Content) -> Done needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn scan(hub: Hub, id: u64, c: Content, fresh: bool) -> Done needs { std.sys.Fs, std.tasks.Tasks } {
     try {
         std.sys.Fs.make_dir_all(c.root)?
         storage.create_empty_files(c.root, c.torrent)?
-        let found = find_held(hub.home, c)?
+        let found = find_held(hub.home, c, fresh)?
         .Scanned { id, held: found.held, uploaded: found.uploaded, downloaded: found.downloaded }
     } catch {
         std.sys.IoError { path, kind } => failed(id, std.sys.IoError { path, kind }),
@@ -56,9 +56,9 @@ priv fn save(hub: Hub, id: u64, c: Content, held: storage.Bitfield, uploaded: u6
 pub fn work_disk(hub: Hub) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     while (try hub.disk.recv()) is .Ok(job) {
         let done = match move job {
-            .Scan { id, content } => {
+            .Scan { id, content, fresh } => {
                 defer Shared.release(move content)
-                content.with { c => scan(hub, id, c) }
+                content.with { c => scan(hub, id, c, fresh) }
             },
             .Store { id, content, piece, data } => {
                 defer Shared.release(move content)
@@ -71,6 +71,14 @@ pub fn work_disk(hub: Hub) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } 
             .Save { id, content, held, uploaded, downloaded } => {
                 defer Shared.release(move content)
                 content.with { c => save(hub, id, c, held, uploaded, downloaded) }
+            },
+            .Forget { id, content, delete } => {
+                defer Shared.release(move content)
+                content.with { c =>
+                    std.sys.Fs.remove(resume_path(hub.home, c)) ?? ()
+                    if delete { storage.remove(c.root, c.torrent) }
+                }
+                Done.Forgotten { id }
             },
         }
         hub.report(move done)

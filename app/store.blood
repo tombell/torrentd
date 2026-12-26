@@ -1,0 +1,54 @@
+/// The torrents the daemon has, one pair of files each in `torrents` in the home folder.
+namespace torrentd
+
+/// What the user chose for one torrent.
+@derive(std.Json)
+pub struct Choice {
+    pub folder: str
+    pub paused: bool = false
+}
+
+priv fn stored_path(home: str, hash: str, suffix: str) -> str { std.path.join(std.path.join(home, "torrents"), "$hash.$suffix") }
+
+pub fn save_choice(home: str, hash: str, c: Choice) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(stored_path(home, hash, "json"), std.bytes.of_str(std.json.encode(c)))?
+}
+
+pub fn load_choice(home: str, hash: str) -> Option<Choice> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(stored_path(home, hash, "json"), MAX_SETTINGS) ?? { return .None }
+    (try std.json.decode<Choice>(bytes.to_str() ?? "")).ok()
+}
+
+/// Stores a torrent. The choice goes last: a torrent without one was never fully added.
+pub fn save_torrent(home: str, hash: str, bytes: [u8], c: Choice) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(home, "torrents"))?
+    std.sys.Fs.write_atomic(stored_path(home, hash, "torrent"), bytes)?
+    save_choice(home, hash, c)?
+}
+
+pub fn drop_torrent(home: str, hash: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove(stored_path(home, hash, "json"))?
+    std.sys.Fs.remove(stored_path(home, hash, "torrent"))?
+}
+
+/// Gives the engine every stored torrent. One that can't be read is reported and left alone.
+pub fn load_torrents(hub: Hub, policy: Policy) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let dir = std.path.join(hub.home, "torrents")
+    std.sys.Fs.make_dir_all(dir)?
+    for entry in std.sys.Fs.list(dir)? {
+        let hash = entry.name.strip_suffix(".json") ?? { continue }
+        let .Some(choice) = load_choice(hub.home, hash) else {
+            std.sys.Stdio.eprintln("torrentd: skipped $hash: its saved choices are damaged")
+            continue
+        }
+        try {
+            let torrent = load(stored_path(hub.home, hash, "torrent"))?
+            // A tracker may have been disallowed since. The engine then shows the torrent as refused.
+            let urls = policy.trackers(torrent) ?? []
+            hub.command(.Add { content: Content { root: choice.folder.clone(), torrent }, urls, paused: choice.paused })
+        } catch {
+            std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("torrentd: skipped $hash: $kind"),
+            metainfo.Refused { why } => std.sys.Stdio.eprintln("torrentd: skipped $hash: $why"),
+        }
+    }
+}

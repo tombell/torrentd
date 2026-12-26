@@ -2,7 +2,23 @@
 
 A BitTorrent daemon with a web UI, written in [Blood](https://github.com/anomalyco/blood). It runs in the background on macOS.
 
-> Early work: it downloads and seeds single torrents from the command line. There's no daemon to add torrents to yet. See [Phases](#phases).
+> Early work: the daemon and command line are usable. The web UI and magnet links aren't there yet. See [Phases](#phases).
+
+## Use
+
+```sh
+torrentd password                     # for the web UI
+torrentd install                      # run at login, under launchd
+torrentd add FILE.torrent [FOLDER]
+torrentd list
+torrentd pause NAME                   # also start, recheck, and remove [--delete-data]
+torrentd settings                     # show them all
+torrentd settings max_up 5000         # KiB a second
+```
+
+`torrentd` alone lists every command. To open the web UI to other machines on a Tailscale network, set `web_address` to this machine's Tailscale address and `hosts` to its Tailscale name, then restart.
+
+Everything is kept in `~/Library/Application Support/torrentd`, or in `TORRENTD_HOME`. The folder must be private to you, as it holds torrents with passkeys, the password's hash, and the token the command line uses.
 
 ## Design
 
@@ -20,7 +36,9 @@ Choices worth knowing:
 - When a piece fails its check, the bad copy is kept until a good one arrives. Comparing them shows which peer sent bad blocks, so honest peers are never banned with it.
 - A plain struct shared between threads must not be marked `linear`: that stops it being `Shareable`. Its linear fields already make it impossible to drop.
 - State is saved every minute, on completion and on exit, after the data is flushed. At the next start, saved pieces are trusted only if every file's size and time still match; everything else is hashed again. So a crash or `kill -9` never loses a verified piece.
-- `pkg/peername` is the only C binding: Blood's standard library can't tell who connected to a socket.
+- The web server answers only to host names it knows, which stops DNS rebinding. Browsers sign in with a password (Argon2id), and each change needs a token from the session.
+- A browser can't change the download folder, addresses or host names, and can only add torrents under the download folder. Otherwise the password alone would let someone write anywhere on the machine. The command line can, with a token from the home folder.
+- `pkg/native` holds the only two C calls: who connected to a socket, and where this program is.
 
 ## Phases
 
@@ -30,7 +48,7 @@ Choices worth knowing:
 | 1 | Torrent files, magnets, storage, piece checking | Done |
 | 2 | Downloading, private torrent rules, no tracker requests to local addresses | Done |
 | 3 | Seeding, limits, crash recovery | Done |
-| 4 | Daemon, JSON API, CLI, launchd | |
+| 4 | Daemon, JSON API, CLI, launchd | Done, except the reboot test |
 | 5 | Web UI | |
 | 6 | Magnets, DHT, peer exchange | |
 | 7 | Hardening: a week with 50 torrents | |
@@ -44,7 +62,7 @@ blood check
 blood lint
 blood test
 mkdir -p build && blood build torrentd.main -o build/torrentd
-build/torrentd download FILE.torrent FOLDER          # --seed keeps uploading afterwards
+build/torrentd download FILE.torrent FOLDER          # one torrent, without the daemon; --seed keeps uploading
 build/torrentd info FILE.torrent
 build/torrentd verify FILE.torrent FOLDER
 ```
@@ -57,5 +75,5 @@ build/torrentd verify FILE.torrent FOLDER
 | `pkg/wire` | Peer protocol messages |
 | `pkg/tracker` | HTTP and UDP tracker messages |
 | `pkg/swarm` | Which blocks to ask which peer for, and who may download from us |
-| `pkg/peername` | The address of a connected peer |
+| `pkg/native` | C calls |
 | `app` | The daemon and command line |

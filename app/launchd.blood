@@ -1,0 +1,69 @@
+/// Running at login under launchd, and again whenever the daemon stops with an error.
+namespace torrentd
+
+const LABEL: str = "local.torrentd"
+
+priv fn plist_path() -> str needs { std.sys.Env } {
+    std.path.join(std.sys.Env.var("HOME") ?? "/", "Library/LaunchAgents/$LABEL.plist")
+}
+
+fn xml(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+
+/// The job's description. `home` is passed on, as launchd starts jobs with an empty environment.
+fn plist_text(program: str, home: str, log: str) -> str {
+    """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+      <key>Label</key><string>$LABEL</string>
+      <key>RunAtLoad</key><true/>
+      <key>KeepAlive</key>
+      <dict><key>SuccessfulExit</key><false/></dict>
+      <key>ThrottleInterval</key><integer>15</integer>
+      <key>ProgramArguments</key>
+      <array>
+        <string>${xml(program)}</string>
+        <string>serve</string>
+      </array>
+      <key>EnvironmentVariables</key>
+      <dict><key>TORRENTD_HOME</key><string>${xml(home)}</string></dict>
+      <key>StandardErrorPath</key><string>${xml(log)}</string>
+      <key>Umask</key><integer>63</integer>
+      <key>ProcessType</key><string>Standard</string>
+    </dict>
+    </plist>
+    """
+}
+
+priv fn domain() -> str needs { std.sys.Process } fails { std.sys.IoError, Wrong } {
+    let argv: Vec<str> = ["/usr/bin/id", "-u"]
+    let ran = run_tool(argv, "", 64)? ?? { fail Wrong { why: "can't find the user's id" } }
+    "gui/${(ran.out.to_str() ?? "").trim()}"
+}
+
+priv fn launchctl(args: Vec<str>) -> Ran needs { std.sys.Process } fails { std.sys.IoError, Wrong } {
+    let argv: Vec<str> = ["/bin/launchctl"]
+    for a in args { argv.push(a.clone()) }
+    run_tool(argv, "", 1_048_576)? ?? { fail Wrong { why: "launchctl said too much" } }
+}
+
+/// Has launchd run the daemon now and at every login.
+pub fn install(home: str) -> str needs { native.System, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Wrong } {
+    let program = std.path.resolve(native.own_path() ?? { fail Wrong { why: "can't find where torrentd is installed" } })?
+    let log = std.path.join(std.sys.Env.var("HOME") ?? "/", "Library/Logs/torrentd.log")
+    let path = plist_path()
+    let at = domain()?
+    let _ = launchctl(["bootout", "$at/$LABEL"])?
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(plist_text(program, home, log)))?
+    let ran = launchctl(["bootstrap", at.clone(), path.clone()])?
+    if !ran.ok { fail Wrong { why: "launchctl: ${ran.why}" } }
+    "running, and will start at login\nlog: $log\n"
+}
+
+pub fn uninstall() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Wrong } {
+    let path = plist_path()
+    let _ = launchctl(["bootout", "${domain()?}/$LABEL"])?
+    if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+    "stopped and removed from launchd; torrents and settings are kept\n"
+}

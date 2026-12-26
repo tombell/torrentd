@@ -28,7 +28,7 @@ pub fn Policy.trackers(p: Policy, t: metainfo.Torrent) -> Vec<str> fails { metai
         }
     }
     if t.private && out.is_empty() {
-        fail metainfo.Refused { why: "private torrent: allow its tracker with --private-tracker HOST once you know it accepts torrentd" }
+        fail metainfo.Refused { why: "private torrent: add its tracker to private_trackers once you know it accepts torrentd" }
     }
     out
 }

@@ -1,31 +1,17 @@
-/// The command line, and `serve`: the engine loop, workers and HTTP server in one process, stopped
-/// by a signal.
-///
-/// `TORRENTD_WEB_PORT` (9191) and `TORRENTD_PEER_PORT` (51500) choose the ports.
-/// The web server is on loopback only.
+/// The command line, and the daemon itself: engine, workers and web server in one process, stopped by
+/// a signal.
 namespace torrentd
 
-const DISK_WORKERS: u64 = 2
+const DISK_WORKERS: u64 = 4
 const TRACKER_WORKERS: u64 = 4
 
 /// The web server ended with an error.
 pub struct WebFailed { detail: str }
 
-fn port_from(name: str, fallback: u16) -> u16 needs { std.sys.Env } {
-    let .Some(text) = std.sys.Env.var(name) else { return fallback }
-    let n = std.num.parse_u64(text) ?? 65536
-    if n > 65535 { fallback } else { n.to_u16() }
-}
-
-/// The folder for what must survive a restart: `TORRENTD_HOME`, or the usual place on macOS.
-fn home_folder() -> str needs { std.sys.Env } {
-    if std.sys.Env.var("TORRENTD_HOME") is .Some(dir) { return dir.clone() }
-    std.path.join(std.sys.Env.var("HOME") ?? "/", "Library/Application Support/torrentd")
-}
-
-/// Prints progress once a second while a `download` runs.
-priv layer Progress(hub: view Hub): http.Ticker needs { std.sys.Stdio } {
+/// Prints progress once a second when `on`, for `download`.
+priv layer Progress(hub: view Hub, on: bool): http.Ticker needs { std.sys.Stdio } {
     fn on_tick(_now_ms: u64) -> http.TickAction {
+        if !on { return .Continue }
         for t in hub.read().torrents {
             let done = (t.total - t.left) * 100 / t.total
             std.sys.Stdio.eprintln("${t.name}: ${t.state} $done% down ${t.down_rate / 1024} KiB/s, up ${t.up_rate / 1024} KiB/s, ${t.peers} peers (${t.tracker})")
@@ -34,23 +20,54 @@ priv layer Progress(hub: view Hub): http.Ticker needs { std.sys.Stdio } {
     }
 }
 
-/// Runs the daemon until a signal. Given a torrent, downloads it, and with `until_done` stops when it's whole.
-pub fn run(only: Option<Content>, until_done: bool, move policy: Policy, limits: Limits, web_port: u16, peer_port: u16) -> Snapshot needs { std.sys.Host, std.tasks.Tasks, peername.Sockets } fails { std.sys.IoError, WebFailed } {
-    let progress = only is .Some(_)
+/// What a run of the daemon does.
+pub enum Job {
+    /// Every stored torrent, until a signal.
+    Serve
+    /// One torrent. Without `stay`, stops when it's whole.
+    Only { content: Content, stay: bool }
+}
+
+/// Holds the home folder for one process, or two would write the same files.
+priv fn lock_home(home: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError, Wrong } {
+    let fd = std.sys.Fs.open(std.path.join(home, "lock"), .ReadWriteCreateNoFollow)?
+    let taken = (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) is .Err(_)
+    if taken {
+        std.sys.Fs.close_quiet(move fd)
+        fail Wrong { why: "torrentd is already running" }
+    }
+    fd
+}
+
+/// Runs the daemon to the end of its job. Answers the last state.
+pub fn run(home: str, job: Job, allow_local: bool) -> Snapshot needs { std.sys.Host, std.tasks.Tasks, native.System } fails { std.sys.IoError, WebFailed, Wrong } {
+    let settings = load_settings(home)?
+    let lock = lock_home(home)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let policy = settings.policy(allow_local)
+    let address = (std.sys.Ipv4Addr.parse(settings.web_address) ?? { fail Wrong { why: "web_address must be an IPv4 address" } }).bits()
+    let (web_port, peer_port) = (settings.web_port, settings.peer_port)
+    let progress = job is .Only { .. }
+    let until_done = if job is .Only { stay, .. } { !stay } else { false }
     // Opened before any thread starts, so every thread inherits the signal mask on Linux.
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals) ?? ()
-    let hub = Hub.new(move policy, limits, home_folder())
+    let hub = Hub.new(policy.clone(), settings.limits(), home)
     defer Hub.release(move hub)
-    if only is .Some(c) { let _ = hub.adds.try_send(c.clone()) }
+    let front = Front.new(home, move settings, allow_local)?
+    defer Front.release(move front)
+    match job {
+        .Serve => load_torrents(hub, policy)?,
+        .Only { content, .. } => hub.command(.Add { content: content.clone(), urls: policy.trackers(content.torrent) ?? [], paused: false }),
+    }
 
     provide { http.SseHub.Memory(http.SseHubConfig {}) } {
         scope {
-            let (server, web) = http.BoundServer.bind(http.ServerConfig { port: web_port, drain_ms: 1000, tick_ms: if progress { .Some(1000) } else { .None } })?
+            let (server, web) = http.BoundServer.bind(http.ServerConfig { addr: address, port: web_port, drain_ms: 1000, tick_ms: if progress { .Some(1000) } else { .None } })?
             defer http.ServerHandle.release(move web)
             let engine_web = web.share()
             defer http.ServerHandle.release(move engine_web)
-            std.sys.Stdio.eprintln("torrentd: web http://127.0.0.1:${web.port()}")
+            std.sys.Stdio.eprintln("torrentd: web http://${std.sys.Ipv4Addr.from_bits(address).text()}:${web.port()}")
 
             let engine = fork {
                 // A dead engine must take the web server down with it.
@@ -61,7 +78,7 @@ pub fn run(only: Option<Content>, until_done: bool, move policy: Policy, limits:
             for _ in 0..DISK_WORKERS { workers.push_linear(fork { work_disk(hub) }) }
             for _ in 0..TRACKER_WORKERS { workers.push_linear(fork { work_trackers(hub) }) }
 
-            let failed: Option<str> = provide { Web(hub), http.WorkerLane.None, http.PipeLane.None, Progress(hub) } {
+            let failed: Option<str> = provide { Web(front, hub), http.WorkerLane.None, http.PipeLane.None, Progress(hub, progress) } {
                 try {
                     http.BoundServer.run_on_signals(move server, signals)?
                     .None
@@ -83,62 +100,61 @@ pub fn run(only: Option<Content>, until_done: bool, move policy: Policy, limits:
 }
 
 const USAGE: str = """
-    usage: torrentd serve                                       run the daemon
-           torrentd download [OPTION...] FILE.torrent FOLDER    download one torrent, then stop
-           torrentd info FILE.torrent|MAGNET                    describe a torrent
-           torrentd verify FILE.torrent FOLDER                  check downloaded data
+    usage: torrentd COMMAND
 
-    options:
-      --private-tracker HOST   allow private torrents from a tracker that accepts torrentd
-      --max-down KIB           download at most this many KiB a second
-      --max-up KIB             upload at most this many KiB a second
-      --seed                   keep uploading after a download is done
-      --allow-local            for testing: allow trackers and peers on private networks,
-                               and take connections from this machine only
+    the daemon:
+      serve                         run it here, until Ctrl-C
+      install, uninstall            have launchd run it at login, or stop that
+      password                      set the web UI's password
+      settings [NAME VALUE]         show the settings, or change one
+
+    torrents, by the start of their name or hash:
+      add FILE.torrent [FOLDER]     --paused: don't start it yet
+      list
+      start, pause, recheck NAME
+      remove NAME                   --delete-data: delete its files too
+
+    without the daemon:
+      download FILE.torrent FOLDER  --seed: keep uploading afterwards
+      info FILE.torrent|MAGNET      describe a torrent
+      verify FILE.torrent FOLDER    check downloaded data
+
+      --allow-local                 for testing, with serve and download: allow trackers and peers on
+                                    private networks, and take peers from this machine only
     """
 
-priv struct Options {
-    policy: Policy = Policy {}
-    limits: Limits = Limits {}
-    seed: bool = false
+@derive(Copy)
+pub struct Options {
+    pub allow_local: bool = false
+    pub seed: bool = false
+    pub paused: bool = false
+    pub delete_data: bool = false
 }
 
-/// Takes the options out of `args`, or answers `None` for a wrong one.
+/// Takes the options out of `args`, or answers `None` for one that doesn't exist.
 priv fn take_options(mut args: Vec<str>) -> Option<Options> {
     let o = Options {}
     let rest: Vec<str> = []
-    let i: u64 = 0
-    while i < args.len() {
-        let value = args.get_cloned(i + 1)
-        let used: u64 = 2
-        match args[i] {
-            "--allow-local" => { o.policy.allow_local = true; used = 1 },
-            "--seed" => { o.seed = true; used = 1 },
-            "--private-tracker" => o.policy.private_trackers.push(std.text.lower(value ?? { return .None })),
-            "--max-down" => o.limits.down = kib(value ?? { return .None }) ?? { return .None },
-            "--max-up" => o.limits.up = kib(value ?? { return .None }) ?? { return .None },
+    for a in args {
+        match a {
+            "--allow-local" => o.allow_local = true,
+            "--seed" => o.seed = true,
+            "--paused" => o.paused = true,
+            "--delete-data" => o.delete_data = true,
             word => {
                 if word.starts_with("--") { return .None }
                 rest.push(word.clone())
-                used = 1
             },
         }
-        i += used
     }
     args = move rest
     .Some(o)
 }
 
-/// A rate in KiB/s, as bytes.
-priv fn kib(text: str) -> Option<u64> {
-    let n = std.num.parse_u64(text) ?? { return .None }
-    if n > 1_000_000_000 { .None } else { .Some(n * 1024) }
-}
-
-priv fn download(file: str, folder: str, move o: Options) -> u8 needs { std.sys.Host, std.tasks.Tasks, peername.Sockets } fails { std.sys.IoError, WebFailed, metainfo.Refused } {
+priv fn download(home: str, file: str, folder: str, o: Options) -> u8 needs { std.sys.Host, std.tasks.Tasks, native.System } fails { std.sys.IoError, WebFailed, Wrong, metainfo.Refused } {
     let torrent = load(file)?
-    let _ = o.policy.trackers(torrent)?
-    let end = run(.Some(Content { root: folder.clone(), torrent }), !o.seed, o.policy.clone(), o.limits, port_from("TORRENTD_WEB_PORT", 9191), port_from("TORRENTD_PEER_PORT", 51500))?
+    let _ = load_settings(home)?.policy(o.allow_local).trackers(torrent)?
+    let end = run(home, .Only { content: Content { root: std.path.resolve(folder)?, torrent }, stay: o.seed }, o.allow_local)?
     for t in end.torrents {
         std.sys.Stdio.eprintln("${t.name}: ${t.state}${if t.error.is_empty() { "" } else { ": ${t.error}" }}")
         if t.state != "done" && t.state != "seeding" { return 1 }
@@ -146,35 +162,60 @@ priv fn download(file: str, folder: str, move o: Options) -> u8 needs { std.sys.
     0
 }
 
+/// Asks for a new password, twice, without showing it. Reads it from a pipe when there is one.
+priv fn ask_password(home: str) needs { std.sys.Host } fails { std.sys.IoError, Wrong } {
+    let first = std.sys.Tty.prompt_no_echo("New password: ", 1024)?.to_str() ?? { fail Wrong { why: "the password isn't text" } }
+    let again = std.sys.Tty.prompt_no_echo("Again: ", 1024)?.to_str() ?? ""
+    if first != again { fail Wrong { why: "those two differ" } }
+    set_password(home, first)?
+    std.sys.Stdio.eprintln("password set; every browser has to sign in again")
+}
+
+/// Runs a command that needs the home folder. Answers `None` for an unknown one.
+priv fn run_command(args: Vec<str>, o: Options) -> Option<u8> needs { std.sys.Host, std.tasks.Tasks, native.System } fails { std.sys.IoError, WebFailed, Wrong, Refusal, metainfo.Refused } {
+    let home = home_folder()?
+    let said = match (args[0], args.len()) {
+        ("serve", 1) => {
+            let _ = run(home, .Serve, o.allow_local)?
+            std.sys.Stdio.eprintln("torrentd: stopped cleanly")
+            ""
+        },
+        ("download", 3) => return .Some(download(home, args[1], args[2], o)?),
+        ("password", 1) => { ask_password(home)?; "" },
+        ("install", 1) => install(home)?,
+        ("uninstall", 1) => uninstall()?,
+        _ => client(home, args, o)? ?? { return .None },
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str(said))?
+    .Some(0)
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, peername.Sockets } {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.System } {
         let args = std.os.args()
-        let .Some(o) = take_options(mut args) else {
-            std.sys.Stdio.eprintln(USAGE)
-            return 2
-        }
-        let verb = args.get_cloned(0) ?? ""
-        try {
-            if verb == "serve" && args.len() == 1 {
-                let _ = run(.None, false, o.policy.clone(), o.limits, port_from("TORRENTD_WEB_PORT", 9191), port_from("TORRENTD_PEER_PORT", 51500))?
-                std.sys.Stdio.eprintln("torrentd: stopped cleanly")
-                0
-            } else if verb == "download" && args.len() == 3 {
-                download(args[1], args[2], move o)?
-            } else if verb == "info" && args.len() == 2 {
+        let o = take_options(mut args)
+        let code: Option<u8> = try {
+            if args.is_empty() || o is .None {
+                .None
+            } else if args[0] == "info" && args.len() == 2 {
                 std.sys.Stdio.write_out(std.bytes.of_str(describe(args[1])?))?
-                0
-            } else if verb == "verify" && args.len() == 3 {
-                verify(args[1], args[2])?
+                .Some(0)
+            } else if args[0] == "verify" && args.len() == 3 {
+                .Some(verify(args[1], args[2])?)
             } else {
-                std.sys.Stdio.eprintln(USAGE)
-                2
+                run_command(args, o ?? Options {})?
             }
         } catch {
-            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("torrentd: $kind $path"); 1 },
-            WebFailed { detail } => { std.sys.Stdio.eprintln("torrentd: web server: $detail"); 1 },
-            metainfo.Refused { why } => { std.sys.Stdio.eprintln("torrentd: refused: $why"); 1 },
-            storage.Unsafe { path } => { std.sys.Stdio.eprintln("torrentd: not a plain file or folder: $path"); 1 },
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("torrentd: $kind $path"); .Some(1) },
+            WebFailed { detail } => { std.sys.Stdio.eprintln("torrentd: web server: $detail"); .Some(1) },
+            Wrong { why } => { std.sys.Stdio.eprintln("torrentd: $why"); .Some(1) },
+            Refusal { why, .. } => { std.sys.Stdio.eprintln("torrentd: $why"); .Some(1) },
+            metainfo.Refused { why } => { std.sys.Stdio.eprintln("torrentd: refused: $why"); .Some(1) },
+            storage.Unsafe { path } => { std.sys.Stdio.eprintln("torrentd: not a plain file or folder: $path"); .Some(1) },
+        }
+        code ?? {
+            std.sys.Stdio.eprintln(USAGE)
+            2
         }
     }
 }

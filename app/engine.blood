@@ -87,6 +87,8 @@ priv struct Conn {
     /// Bytes from and to the peer since places were last given out.
     gave: u64 = 0
     took: u64 = 0
+    /// Bytes from the peer, over the whole connection.
+    received: u64 = 0
     heard_at: u64 = 0
     sent_at: u64 = 0
 }
@@ -105,13 +107,22 @@ priv struct Known {
 priv enum State { Checking, Downloading, Done, Failed }
 
 priv struct Torrent {
-    content: Shared<Content>
+    /// `None` once removed. A removed torrent keeps its place, as late results still name it.
+    content: Option<Shared<Content>>
     name: str
     info_hash: [u8; 20]
     pieces: u64
     piece_len: u64
     total: u64
     state: State = .Checking
+    paused: bool = false
+    /// Disk jobs under way.
+    busy: u64 = 0
+    /// Set while being removed: whether to delete the files, and whether a worker is on it.
+    removing: Option<bool> = .None
+    forgetting: bool = false
+    /// Whether to check everything on disk again once no disk job is under way.
+    recheck: bool = false
     error: str = ""
     swarm: swarm.Swarm
     known: Vec<Known> = []
@@ -121,6 +132,7 @@ priv struct Torrent {
     /// From earlier runs.
     old_downloaded: u64 = 0
     old_uploaded: u64 = 0
+    scanned: bool = false
     /// Bytes since the last rate reading, and that rate.
     recent: u64 = 0
     rate: u64 = 0
@@ -172,8 +184,24 @@ priv fn Engine.release(move e: Engine) needs { std.sys.Net, std.sys.Poll } {
     std.sys.Poll.close(mut poll) ?? ()
     torrents.drain_with { move t =>
         let Torrent { content, .. } = move t
-        Shared.release(move content)
+        if move content is .Some(c) { Shared.release(move c) }
     }
+}
+
+/// Whether a torrent may talk to peers.
+priv fn is_active(e: Engine, t: u64) -> bool {
+    let tor = e.torrents[t]
+    !tor.paused && tor.removing is .None && (tor.state == .Downloading || (tor.state == .Done && e.seeding))
+}
+
+/// Another handle to a torrent's content, for a disk job. Counts the job.
+priv fn lend(mut e: Engine, t: u64) -> Option<Shared<Content>> {
+    let held: Option<Shared<Content>> = match e.torrents[t].content {
+        .Some(c) => .Some(c.share()),
+        .None => .None,
+    }
+    if held is .Some(_) { e.torrents[t].busy += 1 }
+    held
 }
 
 priv fn token_of(slot: u64, gen: u32) -> std.sys.Token { std.sys.Token { raw: (gen.to_u64() << 32) | slot } }
@@ -190,7 +218,8 @@ priv fn drop_conn(mut e: Engine, slot: u64, failed: bool, now: u64) needs { std.
     if e.conns[slot].phase == .Open {
         e.torrents[t].swarm.remove_peer(e.conns[slot].peer)
         // What never left our side wasn't uploaded.
-        e.torrents[t].uploaded -= std.num.min(e.conns[slot].outbox.len(), e.conns[slot].queued)
+        let unsent = std.num.min(e.conns[slot].outbox.len(), e.conns[slot].queued)
+        e.torrents[t].uploaded -= std.num.min(unsent, e.torrents[t].uploaded)
     }
     if e.conns[slot].known is .Some(k) {
         e.torrents[t].known[k].connected = false
@@ -235,10 +264,10 @@ priv fn dial(mut e: Engine, t: u64, k: u64, now: u64) needs { std.sys.Net, std.s
 }
 
 /// Takes in everyone waiting at `listener`.
-priv fn accept_all(mut e: Engine, hub: Hub, listener: std.os.Fd, now: u64) needs { std.sys.Net, std.sys.Poll, peername.Sockets } {
+priv fn accept_all(mut e: Engine, hub: Hub, listener: std.os.Fd, now: u64) needs { std.sys.Net, std.sys.Poll, native.System } {
     while (try std.sys.Net.accept_nonblocking(listener)) is .Ok(client) {
         let fd = std.os.into_raw(move client)
-        let ip = peername.of(fd)
+        let ip = native.peer_ip(fd)
         let welcome = if ip is .Some(a) { !e.banned.contains(a) } else { false }
         if !welcome || used_conns(e) >= e.max_conns {
             close_raw(fd)
@@ -308,7 +337,8 @@ priv fn feed_peer(mut e: Engine, hub: Hub, slot: u64) {
         let _ = e.conns[slot].asks.try_remove(0)
         e.up.take(ask.len)
         e.conns[slot].reading += ask.len
-        hub.queue_disk(.Read { id: t, content: e.torrents[t].content.share(), slot, gen: e.conns[slot].gen, ask })
+        let gen = e.conns[slot].gen
+        if lend(mut e, t) is .Some(content) { hub.queue_disk(.Read { id: t, content: move content, slot, gen, ask }) }
     }
 }
 
@@ -398,6 +428,7 @@ priv fn on_message(mut e: Engine, hub: Hub, slot: u64, msg: wire.Message, b: [u8
                 e.torrents[t].downloaded += to - from
                 e.torrents[t].recent += to - from
                 e.conns[slot].gave += to - from
+                e.conns[slot].received += to - from
             }
             for (other, r) in cancels {
                 for i in 0..e.conns.len() {
@@ -407,7 +438,7 @@ priv fn on_message(mut e: Engine, hub: Hub, slot: u64, msg: wire.Message, b: [u8
                 }
             }
             if move got is .Finished { piece, data } {
-                hub.queue_disk(.Store { id: t, content: e.torrents[t].content.share(), piece, data: move data })
+                if lend(mut e, t) is .Some(content) { hub.queue_disk(.Store { id: t, content: move content, piece, data: move data }) }
             }
             true
         },
@@ -420,9 +451,8 @@ priv fn greet(mut e: Engine, slot: u64, h: wire.Handshake) -> bool {
     let t = for i in 0..e.torrents.len() { if e.torrents[i].info_hash == h.info_hash { break i } } else { return false }
     let dialled = e.conns[slot].known is .Some(_)
     if dialled && e.conns[slot].torrent != t { return false }
-    let open = e.torrents[t].state == .Downloading || (e.torrents[t].state == .Done && e.seeding)
     // Our own id means we dialled ourselves.
-    if !open || h.peer_id == e.peer_id { return false }
+    if !is_active(e, t) || h.peer_id == e.peer_id { return false }
     let peers: u64 = 0
     for c in e.conns {
         if c.phase == .Open && c.torrent == t {
@@ -505,10 +535,14 @@ priv fn on_socket(mut e: Engine, hub: Hub, ev: std.sys.PollEvent, now: u64) need
     if !ok || is_useless(mut e, slot) || !flush(mut e, slot, now) { drop_conn(mut e, slot, !ok, now) }
 }
 
-priv fn add_torrent(mut e: Engine, hub: Hub, move c: Content) {
-    let id = e.torrents.len()
-    let urls = hub.policy.trackers(c.torrent) ?? []
-    // The caller checked the policy; this makes sure nothing can get here without it.
+priv fn find_torrent(e: Engine, hash: [u8; 20]) -> Option<u64> {
+    for t in 0..e.torrents.len() { if e.torrents[t].info_hash == hash && e.torrents[t].content is .Some(_) { return .Some(t) } }
+    .None
+}
+
+priv fn add_torrent(mut e: Engine, hub: Hub, move c: Content, move urls: Vec<str>, paused: bool) {
+    if find_torrent(e, c.torrent.info_hash) is .Some(_) { return }
+    // Whoever sent it checked the policy; this makes sure no private torrent gets by without that.
     let refused = c.torrent.private && urls.is_empty()
     let pieces = c.torrent.pieces()
     e.seed += 1
@@ -521,11 +555,104 @@ priv fn add_torrent(mut e: Engine, hub: Hub, move c: Content) {
         swarm: swarm.Swarm.new(c.torrent.piece_len, c.torrent.total, storage.Bitfield.new(pieces), e.seed),
         state: if refused { State.Failed } else { State.Checking },
         error: if refused { "private torrent refused" } else { "" },
+        paused,
         urls,
-        content: Shared.new(move c),
+        content: .Some(Shared.new(move c)),
     }
-    if t.state == .Checking { hub.queue_disk(.Scan { id, content: t.content.share() }) }
     e.torrents.push_linear(move t)
+    if !refused { scan_now(mut e, hub, e.torrents.len() - 1, false) }
+}
+
+priv fn scan_now(mut e: Engine, hub: Hub, t: u64, fresh: bool) {
+    e.torrents[t].state = .Checking
+    e.torrents[t].error = ""
+    if lend(mut e, t) is .Some(content) { hub.queue_disk(.Scan { id: t, content: move content, fresh }) }
+}
+
+/// Does what the web server asks.
+priv fn on_command(mut e: Engine, hub: Hub, move c: Command, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    match move c {
+        .Add { content, urls, paused } => add_torrent(mut e, hub, move content, move urls, paused),
+        .Start { hash } => {
+            if find_torrent(e, hash) is .Some(t) {
+                e.torrents[t].paused = false
+                e.torrents[t].ask_at = now
+                if e.torrents[t].state == .Failed && !e.torrents[t].urls.is_empty() { e.torrents[t].recheck = true }
+            }
+        },
+        .Pause { hash } => {
+            if find_torrent(e, hash) is .Some(t) {
+                e.torrents[t].paused = true
+                drop_torrent_conns(mut e, t, now)
+            }
+        },
+        .Recheck { hash } => {
+            if find_torrent(e, hash) is .Some(t) {
+                drop_torrent_conns(mut e, t, now)
+                e.torrents[t].state = .Checking
+                e.torrents[t].recheck = true
+            }
+        },
+        .Remove { hash, delete } => {
+            if find_torrent(e, hash) is .Some(t) {
+                e.torrents[t].removing = .Some(delete)
+                drop_torrent_conns(mut e, t, now)
+            }
+        },
+        .Limit { limits } => {
+            e.down.rate = limits.down
+            e.up.rate = limits.up
+            e.max_conns = limits.peers
+        },
+        .Describe { hash, ask } => { let _ = hub.answers.send(describe_torrent(e, hash, ask)) },
+    }
+}
+
+priv fn describe_torrent(e: Engine, hash: [u8; 20], ask: u64) -> Detail {
+    let .Some(t) = find_torrent(e, hash) else { return Detail { ask } }
+    let .Some(content) = e.torrents[t].content else { return Detail { ask } }
+    let held = e.torrents[t].swarm.held()
+    let out = content.with { c =>
+        let files: Vec<FileView> = []
+        for f in c.torrent.files {
+            if f.pad { continue }
+            // The bytes of each held piece that fall in this file.
+            let done: u64 = 0
+            if f.len > 0 {
+                for p in f.offset / c.torrent.piece_len..=(f.offset + f.len - 1) / c.torrent.piece_len {
+                    if !held.get(p) { continue }
+                    let from = std.num.max(p * c.torrent.piece_len, f.offset)
+                    done += std.num.min(p * c.torrent.piece_len + c.torrent.piece_size(p), f.offset + f.len) - from
+                }
+            }
+            files.push(FileView { path: printable(f.path), len: f.len, done })
+        }
+        Detail { ask, found: true, folder: c.root.clone(), private: c.torrent.private, files }
+    }
+    out.pieces = e.torrents[t].pieces
+    out.piece_len = e.torrents[t].piece_len
+    out.held = held.count()
+    out.trackers = [tracker_host(u) for u in e.torrents[t].urls]
+    for c in e.conns {
+        if c.phase != .Open || c.torrent != t { continue }
+        let address = if c.ip is .Some(ip) { ip.text() } else if c.known is .Some(k) { e.torrents[t].known[k].addr.ip().text() } else { "" }
+        out.peers.push(PeerView {
+            address, client: client_name(c.peer_id), has: e.torrents[t].swarm.count(c.peer) * 100 / out.pieces,
+            sent: c.queued - std.num.min(c.queued, c.outbox.len()), received: c.received, incoming: c.known is .None,
+        })
+    }
+    out
+}
+
+/// The client in a peer id such as `-TR4100-...`, as its two letters and version.
+fn client_name(id: [u8; 20]) -> str {
+    let out = ""
+    if id[0] != '-' || id[7] != '-' { return "?" }
+    for i in 1..7 {
+        if !(id[i] >= '0' && id[i] <= '9') && !(id[i] >= 'A' && id[i] <= 'Z') && !(id[i] >= 'a' && id[i] <= 'z') { return "?" }
+        std.text.push_char(mut out, std.text.Char(id[i].to_u32()))
+    }
+    out
 }
 
 priv fn fail_torrent(mut e: Engine, t: u64, why: str, now: u64) needs { std.sys.Net, std.sys.Poll } {
@@ -554,9 +681,20 @@ priv fn finish_torrent(mut e: Engine, t: u64, now: u64) needs { std.sys.Net, std
 
 priv fn on_reply(mut e: Engine, hub: Hub, t: u64, event: tracker.Event, reply: Result<tracker.Reply, str>, now: u64) {
     e.torrents[t].asking = false
+    if event == .Stopped {
+        // Heard or not, the next announce starts a new session, whose totals trackers count from 0.
+        e.torrents[t].announced = false
+        e.torrents[t].event = .Started
+        e.torrents[t].ask_at = now
+        e.torrents[t].old_uploaded += e.torrents[t].uploaded
+        e.torrents[t].old_downloaded += e.torrents[t].downloaded
+        e.torrents[t].uploaded = 0
+        e.torrents[t].downloaded = 0
+        return
+    }
     match reply {
         .Ok(r) => {
-            e.torrents[t].announced = event != .Stopped
+            e.torrents[t].announced = true
             if event == .Completed { e.torrents[t].completed = false }
             e.torrents[t].event = .None
             e.torrents[t].misses = 0
@@ -599,6 +737,14 @@ priv fn on_read(mut e: Engine, hub: Hub, t: u64, slot: u64, ask: wire.Request, m
     if !flush(mut e, slot, now) { drop_conn(mut e, slot, true, now) }
 }
 
+/// Lets go of a removed torrent. Only its place stays.
+priv fn forget(mut e: Engine, t: u64) {
+    let gone: Option<Shared<Content>> = .None
+    if std.mem.replace(mut e.torrents[t].content, move gone) is .Some(c) { Shared.release(move c) }
+    e.torrents[t].swarm = swarm.Swarm.new(1, 0, storage.Bitfield.new(0), 0)
+    e.torrents[t].known.clear()
+}
+
 /// Drops peers that sent bad data, for good.
 priv fn ban(mut e: Engine, t: u64, guilty: Vec<u64>, now: u64) needs { std.sys.Net, std.sys.Poll } {
     if guilty.is_empty() { return }
@@ -611,20 +757,29 @@ priv fn ban(mut e: Engine, t: u64, guilty: Vec<u64>, now: u64) needs { std.sys.N
     }
 }
 
-/// Takes in new torrents and worker results.
+/// Takes in commands and worker results.
 priv fn on_messages(mut e: Engine, hub: Hub, now: u64) needs { std.sys.Net, std.sys.Poll } {
-    while hub.adds.try_recv() is .Ok(c) { add_torrent(mut e, hub, move c) }
+    while hub.commands.try_recv() is .Ok(c) { on_command(mut e, hub, move c, now) }
     while hub.done.try_recv() is .Ok(done) {
+        if done.disk_torrent() is .Some(t) {
+            e.torrents[t].busy -= 1
+            let last = done is .Forgotten { .. } || done is .Saved { .. }
+            // Its connections are gone, and nothing else about it matters now.
+            if e.torrents[t].removing is .Some(_) && !last { continue }
+        }
         match move done {
             .Scanned { id, held, uploaded, downloaded } => {
                 let t = id
-                e.torrents[t].old_uploaded = uploaded
-                e.torrents[t].old_downloaded = downloaded
+                // A second scan must not bring back totals that have grown since.
+                if !e.torrents[t].scanned {
+                    e.torrents[t].old_uploaded = uploaded
+                    e.torrents[t].old_downloaded = downloaded
+                    e.torrents[t].scanned = true
+                }
                 e.torrents[t].unsaved = true
                 e.torrents[t].save_at = now + SAVE_NS
                 e.seed += 1
-                let content = e.torrents[t].content.with { c => (c.torrent.piece_len, c.torrent.total) }
-                e.torrents[t].swarm = swarm.Swarm.new(content.0, content.1, move held, e.seed)
+                e.torrents[t].swarm = swarm.Swarm.new(e.torrents[t].piece_len, e.torrents[t].total, move held, e.seed)
                 if e.torrents[t].swarm.is_done() { finish_torrent(mut e, t, now) } else { e.torrents[t].state = .Downloading }
             },
             .Stored { id, piece } => {
@@ -642,6 +797,7 @@ priv fn on_messages(mut e: Engine, hub: Hub, now: u64) needs { std.sys.Net, std.
                 if e.conns[slot].gen == gen && e.conns[slot].phase == .Open { on_read(mut e, hub, id, slot, ask, move data, now) }
             },
             .Saved { id } => e.torrents[id].saving = false,
+            .Forgotten { id } => forget(mut e, id),
             .DiskFailed { id, why } => fail_torrent(mut e, id, why, now),
             .Announced { id, event, reply } => on_reply(mut e, hub, id, event, reply, now),
         }
@@ -660,10 +816,11 @@ priv fn announce_now(mut e: Engine, hub: Hub, t: u64, event: tracker.Event) {
 
 /// Has a worker save what a restart needs.
 priv fn save_now(mut e: Engine, hub: Hub, t: u64) {
+    let .Some(content) = lend(mut e, t) else { return }
     e.torrents[t].saving = true
     e.torrents[t].unsaved = false
     hub.queue_disk(.Save {
-        id: t, content: e.torrents[t].content.share(), held: e.torrents[t].swarm.held().to_owned(),
+        id: t, content: move content, held: e.torrents[t].swarm.held().to_owned(),
         uploaded: e.torrents[t].old_uploaded + e.torrents[t].uploaded,
         downloaded: e.torrents[t].old_downloaded + e.torrents[t].downloaded,
     })
@@ -703,14 +860,33 @@ priv fn on_tick(mut e: Engine, hub: Hub, now: u64) needs { std.sys.Net, std.sys.
     for t in 0..e.torrents.len() {
         let tor = e.torrents[t]
         let due = !tor.asking && !tor.urls.is_empty() && now >= tor.ask_at
-        let active = tor.state == .Downloading || (tor.state == .Done && e.seeding)
+        if tor.content is .None { continue }
+        let active = is_active(e, t)
+        let leaving = (tor.paused || tor.removing is .Some(_)) && tor.announced && !tor.asking
         let finished = tor.completed && tor.announced && !tor.asking && tor.misses == 0
-        if finished {
+        let telling = tor.completed && !tor.paused && tor.removing is .None
+        let removing = tor.removing
+        let recheck = tor.recheck
+        let forgetting = tor.forgetting
+        if tor.busy == 0 {
+            if removing is .Some(delete) {
+                if !forgetting && lend(mut e, t) is .Some(content) {
+                    e.torrents[t].forgetting = true
+                    hub.queue_disk(.Forget { id: t, content: move content, delete })
+                }
+            } else if recheck {
+                e.torrents[t].recheck = false
+                scan_now(mut e, hub, t, true)
+            }
+        }
+        if leaving {
+            announce_now(mut e, hub, t, .Stopped)
+        } else if finished {
             announce_now(mut e, hub, t, .Completed)
-        } else if due && (active || tor.completed) {
+        } else if due && (active || telling) {
             announce_now(mut e, hub, t, e.torrents[t].event)
         }
-        if e.torrents[t].unsaved && !e.torrents[t].saving && now >= e.torrents[t].save_at {
+        if e.torrents[t].unsaved && !e.torrents[t].saving && e.torrents[t].removing is .None && now >= e.torrents[t].save_at {
             save_now(mut e, hub, t)
             e.torrents[t].save_at = now + SAVE_NS
         }
@@ -744,12 +920,13 @@ priv fn view_of(e: Engine) -> Snapshot {
     let out: Vec<TorrentView> = []
     for t in 0..e.torrents.len() {
         let tor = e.torrents[t]
+        if tor.content is .None { continue }
         let peers: u64 = 0
         for c in e.conns { if c.phase == .Open && c.torrent == t { peers += 1 } }
         out.push(TorrentView {
             name: tor.name.clone(),
             hash: std.enc.hex_str(tor.info_hash),
-            state: match tor.state { .Checking => "checking", .Downloading => "downloading", .Done => if e.seeding { "seeding" } else { "done" }, .Failed => "failed" },
+            state: if tor.removing is .Some(_) { "removing" } else if tor.paused && tor.state != .Checking && tor.state != .Failed { "paused" } else { match tor.state { .Checking => "checking", .Downloading => "downloading", .Done => if e.seeding { "seeding" } else { "done" }, .Failed => "failed" } },
             error: tor.error.clone(),
             total: tor.total,
             left: tor.swarm.left(),
@@ -786,12 +963,13 @@ priv fn publish(mut e: Engine, hub: Hub, web: http.ServerHandle, now: u64) needs
 priv fn say_goodbye(mut e: Engine, hub: Hub, mut events: Vec<std.sys.PollEvent>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     for slot in 0..e.conns.len() { drop_conn(mut e, slot, false, std.sys.Clock.now()) }
     let until = std.sys.Clock.now() + GOODBYE_NS
-    let leaving: Vec<u64> = [t for t in 0..e.torrents.len() if e.torrents[t].announced]
+    let leaving: Vec<u64> = [t for t in 0..e.torrents.len() if e.torrents[t].announced && e.torrents[t].event != .Stopped]
     for t in leaving { announce_now(mut e, hub, t, .Stopped) }
     while std.sys.Clock.now() < until {
         let waiting = false
         for t in 0..e.torrents.len() {
             // One already being saved is saved again after, with what came since.
+            if e.torrents[t].removing is .Some(_) { continue }
             if e.torrents[t].unsaved && !e.torrents[t].saving { save_now(mut e, hub, t) }
             if e.torrents[t].saving || (e.torrents[t].announced && leaving.contains(t)) { waiting = true }
         }
@@ -817,7 +995,7 @@ priv fn listen_on(ip: std.sys.IpAddr, port: u16) -> std.os.Fd needs { std.sys.Ne
 }
 
 /// Runs until the hub stops. With `until_done`, stops the web server once no torrent is still going.
-pub fn run_engine(port: u16, until_done: bool, hub: Hub, web: http.ServerHandle) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.SseHub, peername.Sockets } fails { std.sys.IoError } {
+pub fn run_engine(port: u16, until_done: bool, hub: Hub, web: http.ServerHandle) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.SseHub, native.System } fails { std.sys.IoError } {
     let local = hub.policy.allow_local
     let any6: [u8; 16] = [0; 16]
     if local { any6[15] = 1 }

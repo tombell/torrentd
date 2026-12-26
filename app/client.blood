@@ -1,0 +1,126 @@
+/// The commands that talk to a running daemon, through the same API as the web UI.
+namespace torrentd
+
+/// The daemon said no, or isn't there.
+pub struct Refusal { pub why: str, pub absent: bool = false }
+
+const MAX_ANSWER: u64 = 268_435_456
+/// curl's exit code when nothing listens.
+const NOT_LISTENING: i32 = 7
+
+@derive(std.Json)
+priv struct Problem { code: str, message: str }
+
+/// One API request. `body` is a line for curl's settings, or "".
+priv fn call(home: str, method: str, path: str, body: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { std.sys.IoError, Wrong, Refusal } {
+    let s = load_settings(home)?
+    let token = owner_token(home)?
+    let input = "url = \"http://${s.web_address}:${s.web_port}$path\"\nrequest = $method\nheader = \"Authorization: Bearer $token\"\nheader = \"Expect:\"\n$body\n"
+    let argv: Vec<str> = ["/usr/bin/curl", "--disable", "--config", "-", "--silent", "--show-error", "--globoff", "--noproxy", "*", "--max-time", "30", "--write-out", "\n%{http_code}"]
+    let ran = run_tool(argv, input, MAX_ANSWER)? ?? { fail Refusal { why: "the daemon's answer is too large" } }
+    if ran.code == NOT_LISTENING { fail Refusal { why: "the daemon isn't running: start it with torrentd serve, or torrentd install", absent: true } }
+    if !ran.ok { fail Refusal { why: ran.why.clone() } }
+    let text = ran.out.to_str() ?? { fail Refusal { why: "the daemon's answer isn't text" } }
+    // The API's JSON is one line, and curl adds the status after it.
+    let lines = text.split("\n")
+    let status = lines[lines.len() - 1].clone()
+    let answer = lines[0].clone()
+    if status.starts_with("2") { return answer }
+    let p = std.json.decode<Problem>(answer) ?? { fail Refusal { why: "the daemon answered $status" } }
+    fail Refusal { why: p.message.clone() }
+}
+
+fn short(hash: str) -> str { hash[0..std.num.min(8, hash.len())] }
+
+fn size_text(n: u64) -> str {
+    if n >= 1_000_000_000 { return "${n / 1_000_000_000}.${n / 100_000_000 % 10} GB" }
+    if n >= 1_000_000 { return "${n / 1_000_000}.${n / 100_000 % 10} MB" }
+    "${n / 1000} kB"
+}
+
+priv fn list(home: str) -> Snapshot needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { std.sys.IoError, Wrong, Refusal } {
+    std.json.decode<Snapshot>(call(home, "GET", "/api/torrents", "")?) ?? { fail Refusal { why: "the daemon's answer makes no sense" } }
+}
+
+/// The hash of the only torrent whose hash or name starts with `word`.
+priv fn find(home: str, word: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { std.sys.IoError, Wrong, Refusal } {
+    let hits: Vec<str> = []
+    let low = std.text.lower(word)
+    for t in list(home)?.torrents { if t.hash.starts_with(low) || std.text.lower(t.name).starts_with(low) { hits.push(t.hash.clone()) } }
+    if hits.is_empty() { fail Refusal { why: "no torrent starts with $word" } }
+    if hits.len() > 1 { fail Refusal { why: "${hits.len()} torrents start with $word" } }
+    hits[0].clone()
+}
+
+/// Runs one client command. Answers `None` when `args` isn't one.
+pub fn client(home: str, args: Vec<str>, o: Options) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { std.sys.IoError, Wrong, Refusal } {
+    let word = args.get_cloned(1) ?? ""
+    match (args[0], args.len()) {
+        ("list", 1) => {
+            let out = ""
+            for t in list(home)?.torrents {
+                let done = if t.total > 0 { (t.total - t.left) * 100 / t.total } else { 0 }
+                out.push("${short(t.hash)}  ${t.state}  $done% of ${size_text(t.total)}  down ${size_text(t.down_rate)}/s  up ${size_text(t.up_rate)}/s  ${t.name}${if t.error.is_empty() { "" } else { "  (${t.error})" }}\n")
+            }
+            .Some(if out.is_empty() { "no torrents\n" } else { out })
+        },
+        ("add", n) if n == 2 || n == 3 => {
+            let file = curl_quote("@${std.path.resolve(word)?}") ?? { fail Refusal { why: "that file name can't be used" } }
+            let folder = if n == 3 { std.path.resolve(args[2])? } else { "" }
+            let query = "?paused=${if o.paused { "1" } else { "0" }}&folder="
+            std.url.encode_component(mut query, folder)
+            let a = std.json.decode<Added>(call(home, "POST", "/api/torrents$query", "data-binary = $file")?) ?? { fail Refusal { why: "the daemon's answer makes no sense" } }
+            .Some("added ${a.name}\n")
+        },
+        ("start" | "pause" | "recheck", 2) => {
+            let _ = call(home, "POST", "/api/torrents/${find(home, word)?}/${args[0]}", "")?
+            .Some("")
+        },
+        ("remove", 2) => {
+            let _ = call(home, "DELETE", "/api/torrents/${find(home, word)?}?data=${if o.delete_data { "1" } else { "0" }}", "")?
+            .Some("")
+        },
+        ("settings", 1) => .Some("${std.json.format_pretty(std.json.encode(current(home)?)) ?? ""}\n"),
+        ("settings", 3) => .Some(change(home, word, args[2])?),
+        _ => .None,
+    }
+}
+
+/// The daemon's settings, or the saved ones when it isn't running.
+priv fn current(home: str) -> Settings needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { std.sys.IoError, Wrong, Refusal } {
+    load_settings(home)?
+}
+
+/// Changes one setting. Lists are given as words separated by commas.
+priv fn change(home: str, key: str, value: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { std.sys.IoError, Wrong, Refusal } {
+    let s = load_settings(home)?
+    let number = std.num.parse_u64(value) ?? std.u64.MAX
+    let words: Vec<str> = [std.text.lower(w.trim()) for w in value.split(",") if !w.trim().is_empty()]
+    let port = if number > 0 && number <= 65535 { number.to_u16() } else { 0u16 }
+    let live = false
+    match key {
+        "max_down" => { s.max_down = number; live = true },
+        "max_up" => { s.max_up = number; live = true },
+        "max_peers" => { s.max_peers = number; live = true },
+        "private_trackers" => { s.private_trackers = move words; live = true },
+        "folder" => { s.folder = std.path.resolve(value)?; live = true },
+        "hosts" => { s.hosts = move words; live = true },
+        "web_address" => s.web_address = value.clone(),
+        "web_port" => s.web_port = port,
+        "peer_port" => s.peer_port = port,
+        _ => fail Wrong { why: "no setting is called $key" },
+    }
+    if s.web_port == 0 || s.peer_port == 0 { fail Wrong { why: "a port is a number from 1 to 65535" } }
+    s.check()?
+    // The address only changes at a restart, so a running daemon must be asked at the old one first.
+    if live {
+        let body = curl_quote(std.json.encode(s)) ?? { fail Wrong { why: "that value can't be used" } }
+        let gone = try { let _ = call(home, "PUT", "/api/settings", "data = $body")?; false } catch {
+            Refusal { absent: true, .. } => true,
+            _ => ?,
+        }
+        if !gone { return "" }
+    }
+    save_settings(home, s)?
+    if live { "" } else { "restart torrentd for this to take effect\n" }
+}

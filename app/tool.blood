@@ -1,0 +1,35 @@
+/// Running a system tool to its end.
+namespace torrentd
+
+const TOOL_NS: u64 = 35_000_000_000
+
+pub struct Ran {
+    pub ok: bool
+    pub code: i32
+    pub out: std.bytes.Bytes
+    /// The first line it wrote to standard error.
+    pub why: str
+}
+
+/// Runs `argv` with `input` on its standard input, which is where secrets go: any user can read a
+/// process's arguments. Answers `None` for more than `most` bytes of output. Cancelling the task
+/// kills the tool.
+pub fn run_tool(argv: Vec<str>, input: str, most: u64) -> Option<Ran> needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: false })?
+    let out = std.bytes.Bytes.new()
+    let fits = try {
+        child.write_all(std.bytes.of_str(input))?
+        child.close_stdin()
+        while child.read_stdout_within(mut out, TOOL_NS)? > 0 && out.len() <= most {}
+        out.len() <= most
+    } catch {
+        e => { std.sys.IoChild.abort(move child); fail e },
+    }
+    if !fits {
+        std.sys.IoChild.abort(move child)
+        return .None
+    }
+    let end = std.sys.IoChild.close(move child)?
+    let code: i32 = if end.status is .Code(n) { n.to_i32() } else { -1 }
+    .Some(Ran { ok: code == 0, code, out: move out, why: end.stderr.split("\n")[0].trim() })
+}

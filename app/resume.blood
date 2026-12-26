@@ -21,7 +21,7 @@ pub struct Resumed {
 
 const MAX_RESUME: u64 = 67_108_864
 
-priv fn resume_path(home: str, c: Content) -> str {
+pub fn resume_path(home: str, c: Content) -> str {
     std.path.join(std.path.join(home, "resume"), "${std.enc.hex_str(c.torrent.info_hash)}.json")
 }
 
@@ -43,13 +43,13 @@ priv fn load_resume(home: str, c: Content) -> Option<Resume> needs { std.sys.Fs 
 }
 
 /// Finds what's held. Saved pieces are trusted only while every file looks as it did when they were
-/// saved. All others are read and checked: some may have been stored after the last save.
-pub fn find_held(home: str, c: Content) -> Resumed needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, storage.Unsafe } {
+/// saved, and not when `fresh`. All others are read and checked: some may have been stored after the last save.
+pub fn find_held(home: str, c: Content, fresh: bool) -> Resumed needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, storage.Unsafe } {
     let known = storage.Bitfield.new(c.torrent.pieces())
     let .Some(r) = load_resume(home, c) else {
         return Resumed { held: storage.check(c.root, c.torrent, known)? }
     }
-    if r.folder == c.root && r.stamps == storage.stamps(c.root, c.torrent, false)? {
+    if !fresh && r.folder == c.root && r.stamps == storage.stamps(c.root, c.torrent, false)? {
         let bits = std.enc.hex_decode_vec(r.held) ?? []
         if storage.Bitfield.from_bytes(bits, c.torrent.pieces()) is .Some(b) { known = b.clone() }
     }

@@ -1,0 +1,43 @@
+namespace torrentd
+
+test "a password opens the door, wrong ones are counted, and a new one ends old sessions" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("torrentd")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let a = Auth.new(dir.path())?
+        defer Auth.release(move a)
+        assert a.sign_in("anything at all") is .Closed { .. }
+        let set: Option<()> = try set_password(dir.path(), "short")
+        assert set is .None
+        set_password(dir.path(), "correct horse")?
+        assert a.sign_in("wrong horse") is .Wrong
+
+        let .In { cookie, csrf } = a.sign_in("correct horse") else { assert false; return }
+        assert a.who("", cookie) == .Browser { csrf: csrf.clone() }
+        assert a.who("", csrf) == .Nobody
+        assert a.who("", "") == .Nobody
+        assert a.who("Bearer ${owner_token(dir.path())?}", "") == .Owner
+        assert a.who("Bearer ", cookie) == .Nobody
+
+        set_password(dir.path(), "another horse")?
+        assert a.who("", cookie) == .Nobody
+        for _ in 0..MAX_TRIES { assert a.sign_in("correct horse") is .Wrong }
+        // Even the right one has to wait now.
+        assert a.sign_in("another horse") is .Closed { .. }
+    }
+}
+
+test "hosts and cookies are read exactly" {
+    assert bare_host("Brighid.example:9191") == "brighid.example"
+    assert bare_host("[::1]:80") == "[::1]"
+    assert cookie_value("a=1; torrentd=xy; torrentd2=z", "torrentd") == "xy"
+    assert cookie_value("nottorrentd=xy", "torrentd") == ""
+}
+
+test "a browser can only pick folders under the download folder" {
+    assert pick_folder("/dl", "", false) == .Some("/dl")
+    assert pick_folder("/dl", "linux/isos", false) == .Some("/dl/linux/isos")
+    for bad in ["/etc", "../x", "a/../../x", ".ssh", "a//b", "a/.", "~/../x/.."] { assert pick_folder("/dl", bad, false) == .None }
+    assert pick_folder("/dl", "/media/films", true) == .Some("/media/films")
+    assert pick_folder("/dl", "../x", true) == .None
+}

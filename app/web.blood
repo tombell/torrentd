@@ -1,34 +1,257 @@
-/// The HTTP side: a status page, its JSON and live updates.
+/// The HTTP side: the web UI, its JSON API and live updates.
+///
+/// Every request must name a host we know, which stops other sites from reaching us through DNS.
+/// A browser's changes must also carry the session's token, which other sites can't read.
 namespace torrentd
 
 const PAGE: str = """
     <!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width">
-    <title>torrentd</title><h1>torrentd</h1><pre id=s style="white-space:pre-wrap;overflow-wrap:anywhere">connecting</pre>
-    <script>new EventSource('/api/events').onmessage=e=>{s.textContent=JSON.stringify(JSON.parse(e.data),null,2)}</script>
+    <title>torrentd</title><h1>torrentd</h1><p>The web UI comes later. Use the torrentd command.
     """
 
 const HOME: u32 = 1
-const STATUS: u32 = 2
-const EVENTS: u32 = 3
+const LOGIN: u32 = 2
+const LOGOUT: u32 = 3
+const SESSION: u32 = 4
+const LIST: u32 = 5
+const EVENTS: u32 = 6
+const ADD: u32 = 7
+const SHOW: u32 = 8
+const ACT: u32 = 9
+const REMOVE: u32 = 10
+const SETTINGS: u32 = 11
+const CHANGE: u32 = 12
 
-pub layer Web(hub: view Hub): http.Exchange needs { http.SseHub } {
+const COOKIE: str = "torrentd"
+/// How long a request waits for the engine to describe a torrent.
+const DESCRIBE_NS: u64 = 2 * SECOND
+
+@derive(std.Json)
+priv struct Login { password: str }
+
+@derive(std.Json)
+priv struct SessionView { csrf: str }
+
+@derive(std.Json)
+priv struct Added { hash: str, name: str }
+
+/// What the web server needs besides the hub.
+pub struct Front {
+    pub auth: Auth
+    pub settings: Mutex<Settings>
+    pub allow_local: bool
+    pub asks: Atomic<u64>
+}
+
+pub fn Front.new(home: str, move settings: Settings, allow_local: bool) -> Front needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    Front { auth: Auth.new(home)?, settings: Mutex.new(move settings), allow_local, asks: Atomic.new(1) }
+}
+
+pub fn Front.release(move f: Front) {
+    let Front { auth, settings, asks, .. } = move f
+    Auth.release(move auth)
+    let _ = Mutex.into_inner(move settings)
+    let _ = Atomic.into_inner(move asks)
+}
+
+priv fn refuse(status: u16, why: str) -> http.Response { http.Response.error_json(status, "refused", why) }
+
+priv fn who(f: Front, req: http.Request) -> Who needs { std.sys.Fs, std.sys.Clock } {
+    f.auth.who(req.header("authorization") ?? "", cookie_value(req.header("cookie") ?? "", COOKIE))
+}
+
+/// Why a request may not go on, looked at before its body is read.
+priv fn gate(f: Front, req: http.Request) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock } {
+    let host = bare_host(req.header("host") ?? "")
+    let known = f.settings.with { mut s =>
+        host == "localhost" || host == "127.0.0.1" || host == s.web_address || s.hosts.contains(host)
+    }
+    if !known { return .Some(refuse(421, "Unknown host. Add it to hosts in settings.json.")) }
+    let changes = req.head.method != .Get && req.head.method != .Head
+    if changes && req.header("origin") is .Some(origin) {
+        let from = (origin.split_once("://") ?? { return .Some(refuse(403, "Bad origin.")) }).after
+        if std.text.lower(from) != std.text.lower(req.header("host") ?? "") { return .Some(refuse(403, "Bad origin.")) }
+    }
+    if req.route_id == HOME || req.route_id == LOGIN || req.route_id == http.NO_ROUTE { return .None }
+    match who(f, req) {
+        .Nobody => .Some(refuse(401, "Sign in first.")),
+        .Owner => .None,
+        .Browser { csrf } => if changes && (req.header("x-csrf-token") ?? "") != csrf { .Some(refuse(403, "Missing or old token. Reload the page.")) } else { .None },
+    }
+}
+
+/// The value of `name` in the request's query, or "".
+priv fn query_value(req: http.Request, name: str) -> str {
+    let raw = std.text.from_utf8_slice(req.query()) ?? ""
+    for (k, v) in http.parse_query_pairs(raw) ?? [] { if k == name { return v.clone() } }
+    ""
+}
+
+/// The folder for a new torrent. A browser may only pick one under the download folder, or someone
+/// with just the password could write to any place on the machine.
+fn pick_folder(base: str, wanted: str, owner: bool) -> Option<str> {
+    if wanted.is_empty() { return .Some(base.clone()) }
+    if std.path.is_abs(wanted) { return if owner { .Some(std.path.normalize(wanted)) } else { .None } }
+    for part in wanted.split("/") { if part.is_empty() || part.starts_with(".") { return .None } }
+    .Some(std.path.join(base, wanted))
+}
+
+priv fn on_login(f: Front, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let body = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+    let login = std.json.decode<Login>(body) ?? { return refuse(400, "Expected a password.") }
+    match f.auth.sign_in(login.password) {
+        .In { cookie, csrf } => http.Response.json(200, SessionView { csrf })
+            .with_header("Set-Cookie", "$COOKIE=$cookie; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000"),
+        .Wrong => refuse(403, "Wrong password."),
+        .Closed { why } => refuse(429, why),
+    }
+}
+
+priv fn on_add(f: Front, hub: Hub, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let (policy, base) = f.settings.with { mut s => (s.policy(f.allow_local), s.folder.clone()) }
+    let .Some(folder) = pick_folder(base, query_value(req, "folder"), who(f, req) is .Owner) else {
+        return refuse(400, "The folder must be under the download folder.")
+    }
+    try {
+        let torrent = metainfo.parse(req.body_bytes().to_vec())?
+        let urls = policy.trackers(torrent)?
+        let hash = std.enc.hex_str(torrent.info_hash)
+        for t in hub.read().torrents { if t.hash == hash { return refuse(409, "Already here: ${t.name} (${t.state}).") } }
+        if load_choice(hub.home, hash) is .Some(_) { return refuse(409, "Already here.") }
+        let paused = query_value(req, "paused") == "1"
+        save_torrent(hub.home, hash, req.body_bytes(), Choice { folder: folder.clone(), paused })?
+        let name = printable(torrent.name)
+        hub.command(.Add { content: Content { root: folder, torrent }, urls, paused })
+        http.Response.json(201, Added { hash, name })
+    } catch {
+        metainfo.Refused { why } => refuse(422, "Refused: $why"),
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("torrentd: can't store a torrent: $kind $path")
+            refuse(500, "Can't store the torrent: $kind")
+        },
+    }
+}
+
+/// The torrent a request's path names, if the daemon has it.
+priv fn named(hub: Hub, req: http.Request) -> Option<(str, [u8; 20])> {
+    let text = std.text.lower(req.param(0) ?? "")
+    let bytes = std.enc.hex_decode_vec(text) ?? { return .None }
+    if bytes.len() != 20 { return .None }
+    let hash: [u8; 20] = [0; 20]
+    for i in 0..20 { hash[i] = bytes[i] }
+    for t in hub.read().torrents { if t.hash == text && t.state != "removing" { return .Some((text, hash)) } }
+    .None
+}
+
+priv fn on_act(hub: Hub, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let .Some((text, hash)) = named(hub, req) else { return refuse(404, "No such torrent.") }
+    let verb = req.param(1) ?? ""
+    if verb == "recheck" {
+        hub.command(.Recheck { hash })
+        return http.Response.no_content()
+    }
+    if verb != "start" && verb != "pause" { return refuse(404, "No such action.") }
+    let .Some(choice) = load_choice(hub.home, text) else { return refuse(404, "No such torrent.") }
+    choice.paused = verb == "pause"
+    save_choice(hub.home, text, choice) ?? { return refuse(500, "Can't save that.") }
+    hub.command(if choice.paused { .Pause { hash } } else { .Start { hash } })
+    http.Response.no_content()
+}
+
+priv fn on_remove(hub: Hub, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let .Some((text, hash)) = named(hub, req) else { return refuse(404, "No such torrent.") }
+    drop_torrent(hub.home, text) ?? { return refuse(500, "Can't remove that.") }
+    hub.command(.Remove { hash, delete: query_value(req, "data") == "1" })
+    http.Response.no_content()
+}
+
+priv fn on_show(f: Front, hub: Hub, req: http.Request) -> http.Response needs { std.sys.Clock } {
+    let .Some((_, hash)) = named(hub, req) else { return refuse(404, "No such torrent.") }
+    let ask = f.asks.fetch_add(1, std.sync.Ordering.Relaxed)
+    hub.command(.Describe { hash, ask })
+    let until = std.sys.Clock.now() + DESCRIBE_NS
+    while std.sys.Clock.now() < until {
+        // An older answer is one whose request gave up.
+        if hub.answer(until - std.sys.Clock.now()) is .Some(d) && d.ask == ask {
+            return if d.found { http.Response.json(200, d) } else { refuse(404, "No such torrent.") }
+        }
+    }
+    refuse(503, "The daemon is busy.")
+}
+
+/// Changes settings. A browser may change only those that can't harm the machine.
+priv fn on_change(f: Front, hub: Hub, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let body = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+    let next = std.json.decode<Settings>(body) ?? { return refuse(400, "Those settings aren't valid.") }
+    let old = f.settings.with { mut s => s.clone() }
+    if !(who(f, req) is .Owner) {
+        let same = Settings { max_down: old.max_down, max_up: old.max_up, max_peers: old.max_peers, private_trackers: old.private_trackers.clone(), ..next.clone() }
+        if same != old { return refuse(403, "Change that one with the torrentd command, on the machine itself.") }
+    }
+    if (try next.check()) is .Err(e) { return refuse(400, e.why) }
+    save_settings(hub.home, next) ?? { return refuse(500, "Can't save the settings.") }
+    f.settings.with { mut s => s = next.clone() }
+    hub.command(.Limit { limits: next.limits() })
+    http.Response.json(200, next)
+}
+
+pub layer Web(f: view Front, hub: view Hub): http.Exchange needs { http.SseHub, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", HOME)?
-        b.add(.Get, "/api/status", STATUS)?
+        b.add(.Post, "/api/login", LOGIN, http.RoutePolicy { max_body: .Some(4096) })?
+        b.add(.Post, "/api/logout", LOGOUT)?
+        b.add(.Get, "/api/session", SESSION)?
+        b.add(.Get, "/api/torrents", LIST)?
         b.add_stream(.Get, "/api/events", EVENTS)?
+        b.add(.Post, "/api/torrents", ADD, http.RoutePolicy { max_body: .Some(metainfo.MAX_TORRENT_LEN) })?
+        b.add(.Get, "/api/torrents/{hash}", SHOW)?
+        b.add(.Post, "/api/torrents/{hash}/{verb}", ACT)?
+        b.add(.Delete, "/api/torrents/{hash}", REMOVE)?
+        b.add(.Get, "/api/settings", SETTINGS)?
+        b.add(.Put, "/api/settings", CHANGE)?
+    }
+
+    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        match gate(f, req) {
+            .Some(res) => .Reply(res.clone()),
+            .None => .Proceed,
+        }
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if http.unmatched_response(req) is .Some(res) { return .Reply(move res) }
         match req.route_id {
             HOME => .Reply(http.Response.text(200, PAGE.clone()).with_content_type("text/html; charset=utf-8")),
-            STATUS => .Reply(http.Response.json(200, hub.read())),
+            LOGIN => .Reply(on_login(f, req)),
+            LOGOUT => {
+                f.auth.sign_out(cookie_value(req.header("cookie") ?? "", COOKIE))
+                .Reply(http.Response.no_content().with_header("Set-Cookie", "$COOKIE=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"))
+            },
+            SESSION => .Reply(http.Response.json(200, SessionView { csrf: if who(f, req) is .Browser { csrf } { csrf.clone() } else { "" } })),
+            LIST => .Reply(http.Response.json(200, hub.read())),
             EVENTS => {
                 http.SseHub.subscribe(meta.conn_id, TOPIC)
                 http.SseHub.push_to(meta.conn_id, http.SseFrame.data(std.json.encode(hub.read())))
                 .Sse { head: http.ResponseHead.sse(), config: http.SseConfig { heartbeat_ms: 15000 } }
             },
+            ADD => .Reply(on_add(f, hub, req)),
+            SHOW => .Reply(on_show(f, hub, req)),
+            ACT => .Reply(on_act(hub, req)),
+            REMOVE => .Reply(on_remove(hub, req)),
+            SETTINGS => .Reply(http.Response.json(200, f.settings.with { mut s => s.clone() })),
+            CHANGE => .Reply(on_change(f, hub, req)),
             _ => .Reply(http.Response.status(404)),
+        }
+    }
+
+    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
+        for (name, value) in [
+            ("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'"),
+            ("X-Content-Type-Options", "nosniff"),
+            ("Referrer-Policy", "no-referrer"),
+            ("Cache-Control", "no-store"),
+        ] {
+            if (try head.clone().with_header(name, value)) is .Ok(h) { head = h.clone() }
         }
     }
 

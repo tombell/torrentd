@@ -1,0 +1,158 @@
+/// Who may use the web server: a browser that gave the password, or a program that can read the
+/// token in the home folder.
+namespace torrentd
+
+const SESSION_NS: u64 = 30 * 86_400 * SECOND
+const MAX_SESSIONS: u64 = 32
+/// Wrong passwords allowed in a row, and how long the next try then has to wait.
+const MAX_TRIES: u64 = 5
+const TRY_AGAIN_NS: u64 = 30 * SECOND
+const MIN_PASSWORD: u64 = 10
+const MAX_PASSWORD: u64 = 1024
+
+priv struct Session {
+    /// The hash of the cookie, so that memory never holds something that opens the door.
+    key: [u8; 32]
+    csrf: str
+    until: u64
+    /// The stored password when it began. Changing that ends the session.
+    password: str
+}
+
+pub struct Auth {
+    priv home: str
+    priv token: [u8; 32]
+    priv sessions: Mutex<Vec<Session>>
+    priv tries: Mutex<Tries>
+}
+
+priv struct Tries { wrong: u64 = 0, last: u64 = 0 }
+
+/// How a request proved itself.
+@derive(std.Eq, std.Show)
+pub enum Who {
+    Nobody
+    /// The command line. It may do anything the user could do in a shell.
+    Owner
+    /// A signed-in browser, with the token that its changes must carry.
+    Browser { csrf: str }
+}
+
+/// `n` random bytes, in hex.
+pub fn secret(n: u64) -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    let bytes = std.sys.Random.bytes(n) ?? { fail std.sys.IoError { path: "random numbers", kind: .Invalid } }
+    std.enc.hex_str(bytes)
+}
+
+priv fn digest(text: str) -> [u8; 32] { std.crypto.sha256(std.bytes.of_str(text)) }
+
+/// Compares hashes, so how long it takes says nothing about either text.
+priv fn same(a: [u8; 32], b: [u8; 32]) -> bool {
+    let diff: u8 = 0
+    for i in 0..32 { diff |= a[i] ^ b[i] }
+    diff == 0
+}
+
+/// The command line's token, made at first use.
+pub fn owner_token(home: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let path = std.path.join(home, "token")
+    if !std.sys.Fs.exists(path)? { std.sys.Fs.write_atomic(path, std.bytes.of_str(secret(32)?))? }
+    std.sys.Fs.read_regular_bounded(path, 1024)?.to_str() ?? { fail std.sys.IoError { path, kind: .Invalid } }
+}
+
+pub fn Auth.new(home: str) -> Auth needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    Auth { home: home.clone(), token: digest(owner_token(home)?), sessions: Mutex.new([]), tries: Mutex.new(Tries {}) }
+}
+
+pub fn Auth.release(move a: Auth) {
+    let Auth { sessions, tries, .. } = move a
+    let _ = Mutex.into_inner(move sessions)
+    let _ = Mutex.into_inner(move tries)
+}
+
+priv fn hash_password(password: str, salt: str) -> str {
+    // 64 MiB and three passes, the second of RFC 9106's recommended settings.
+    let out = std.crypto.argon2id(std.bytes.of_str(password), std.bytes.of_str(salt), 65536, 3, 4, 32) ?? { return "" }
+    std.enc.hex_str(out)
+}
+
+/// The stored password as `salt:hash`, or "" when none was set.
+priv fn stored_password(home: str) -> str needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(std.path.join(home, "password"), 1024) ?? { return "" }
+    bytes.to_str() ?? ""
+}
+
+/// Changes the password. Every browser has to sign in again.
+pub fn set_password(home: str, password: str) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Wrong } {
+    if password.len() < MIN_PASSWORD { fail Wrong { why: "the password needs at least $MIN_PASSWORD characters" } }
+    if password.len() > MAX_PASSWORD { fail Wrong { why: "the password is too long" } }
+    let salt = secret(16)?
+    let hash = hash_password(password, salt)
+    if hash.is_empty() { fail Wrong { why: "can't hash the password" } }
+    std.sys.Fs.write_atomic(std.path.join(home, "password"), std.bytes.of_str("$salt:$hash"))?
+}
+
+/// What came of a try to sign in.
+pub enum Entry {
+    /// The cookie and the token for changes.
+    In { cookie: str, csrf: str }
+    Wrong
+    /// Too many tries, or no password to try.
+    Closed { why: str }
+}
+
+pub fn Auth.sign_in(a: Auth, password: str) -> Entry needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let wait = a.tries.with { mut t => t.wrong >= MAX_TRIES && now - t.last < TRY_AGAIN_NS }
+    if wait { return .Closed { why: "Too many wrong passwords. Try again in 30 seconds." } }
+    let stored = stored_password(a.home)
+    let parts = stored.split_once(":") ?? { return .Closed { why: "No password is set. Run: torrentd password" } }
+    let right = password.len() <= MAX_PASSWORD && same(digest(hash_password(password, parts.before)), digest(parts.after))
+    a.tries.with { mut t =>
+        t.wrong = if right { 0 } else { t.wrong + 1 }
+        t.last = now
+    }
+    if !right { return .Wrong }
+    let cookie = secret(32) ?? { return .Closed { why: "No random numbers." } }
+    let csrf = secret(32) ?? { return .Closed { why: "No random numbers." } }
+    let s = Session { key: digest(cookie), csrf: csrf.clone(), until: now + SESSION_NS, password: stored.clone() }
+    a.sessions.with { mut all =>
+        all = [x.clone() for x in all if x.until > now]
+        if all.len() >= MAX_SESSIONS { let _ = all.try_remove(0) }
+        all.push(s.clone())
+    }
+    .In { cookie, csrf }
+}
+
+pub fn Auth.sign_out(a: Auth, cookie: str) {
+    let key = digest(cookie)
+    a.sessions.with { mut all => all = [x.clone() for x in all if !same(x.key, key)] }
+}
+
+/// Who sent a request, from its `Authorization` header and session cookie.
+pub fn Auth.who(a: Auth, bearer: str, cookie: str) -> Who needs { std.sys.Fs, std.sys.Clock } {
+    if (try bearer.strip_prefix("Bearer ")) is .Ok(token) { return if same(digest(token), a.token) { .Owner } else { .Nobody } }
+    if cookie.is_empty() { return .Nobody }
+    let key = digest(cookie)
+    let now = std.sys.Clock.now()
+    let stored = stored_password(a.home)
+    a.sessions.with { mut all =>
+        for s in all { if same(s.key, key) && s.until > now && s.password == stored { return Who.Browser { csrf: s.csrf.clone() } } }
+        Who.Nobody
+    }
+}
+
+/// The value of cookie `name` in a `Cookie` header.
+pub fn cookie_value(header: str, name: str) -> str {
+    for part in header.split(";") {
+        if (try part.trim().split_once("=")) is .Ok(kv) && kv.before == name { return kv.after.clone() }
+    }
+    ""
+}
+
+/// A `Host` or origin without its port, in lower case.
+pub fn bare_host(host: str) -> str {
+    let h = std.text.lower(host)
+    if h.starts_with("[") { return "${(h.split_once("]") ?? { return h }).before}]" }
+    h.split(":")[0].clone()
+}
