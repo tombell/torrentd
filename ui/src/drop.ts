@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 
 /** Takes files dropped and magnet links pasted anywhere on the page. Answers whether files hover. */
 export function useDrop(onFiles: (files: File[]) => void, onLink: (link: string) => void) {
   const [hovering, setHovering] = useState(false);
   const takeRef = useRef({ onFiles, onLink });
-  useEffect(() => {
+  // At once, so that nothing acts on what was there a frame ago.
+  useLayoutEffect(() => {
     takeRef.current = { onFiles, onLink };
   });
   useEffect(() => {

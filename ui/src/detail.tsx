@@ -2,12 +2,27 @@ import type { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 
 import { act, messageOf } from "./api.ts";
+import { copy } from "./copy.ts";
 import { useDetail } from "./daemon.ts";
-import { isLink, isStopped, joined, percent, size, stateOf, timeLeft } from "./format.ts";
+import {
+  isLink,
+  isStopped,
+  joined,
+  percent,
+  ratio,
+  size,
+  soon,
+  stateOf,
+  timeLeft,
+} from "./format.ts";
 import { PieceMap } from "./piece-map.tsx";
+import { SpeedGraph } from "./speed-graph.tsx";
+import { Tabs } from "./tabs.tsx";
 import type { Detail as Details, FileView, PeerView, Torrent } from "./types.ts";
 
 const MAX_FILES = 500;
+// Readings the daemon keeps for the graph: MAX_SPEEDS in app/engine.blood.
+const MAX_SPEEDS = 120;
 
 function Files({ files }: { files: FileView[] }) {
   if (!files.length) return <p class="hint">Not known yet.</p>;
@@ -47,21 +62,42 @@ function Peers({ peers }: { peers: PeerView[] }) {
   );
 }
 
-function trackerOf(t: Torrent, d: Details) {
-  if (t.tracker !== "none") return t.tracker;
-  return d.private ? "None" : "None: peers come from the DHT";
+function Trackers({ t, d }: { t: Torrent; d: Details }) {
+  const active = !isStopped(t) && t.state !== "removing";
+  return (
+    <ul id="trackers">
+      {d.trackers.map((host, i) => {
+        const used = i === d.tracker;
+        return (
+          // One host may have several addresses, over HTTP and UDP.
+          // oxlint-disable-next-line react/no-array-index-key
+          <li key={`${host} ${i}`}>
+            <span>{host}</span>
+            <span class="numbers">{used && active ? `asked again in ${soon(d.ask_in)}` : ""}</span>
+            {used && t.tracker && t.tracker !== "none" && <span class="hint">{t.tracker}</span>}
+          </li>
+        );
+      })}
+      <li>
+        <span>DHT and peer exchange</span>
+        <span class="numbers">
+          {d.dht ? "in use" : d.private ? "never, as this torrent is private" : "off"}
+        </span>
+      </li>
+    </ul>
+  );
 }
 
 function Facts({ t, d }: { t: Torrent; d: Details }) {
   const facts: [string, ComponentChildren][] = [
     ["Size", isLink(t) ? "Not known yet" : size(t.total)],
     ["Downloaded", size(t.downloaded)],
-    ["Uploaded", size(t.uploaded)],
+    ["Uploaded", joined(size(t.uploaded), !isLink(t) && `ratio ${ratio(t)}`)],
     ["Folder", d.folder],
-    ["Tracker", trackerOf(t, d)],
     ["Privacy", d.private ? "Private: peers come from its tracker only" : "Public"],
     ["Hash", t.hash],
   ];
+  if (t.added) facts.splice(3, 0, ["Added", new Date(t.added * 1000).toLocaleString()]);
   return (
     <dl id="facts">
       {facts.map(([name, value]) => (
@@ -71,6 +107,31 @@ function Facts({ t, d }: { t: Torrent; d: Details }) {
         </div>
       ))}
     </dl>
+  );
+}
+
+function CopyLink({ link }: { link: string }) {
+  const [said, setSaid] = useState("");
+  useEffect(() => {
+    if (!said) return;
+    const timer = setTimeout(() => setSaid(""), 2000);
+    return () => clearTimeout(timer);
+  }, [said]);
+  return (
+    <button
+      id="copy"
+      disabled={!link}
+      title={
+        link
+          ? "A magnet link, to share this torrent by"
+          : "A private torrent can't be shared by a link"
+      }
+      onClick={async () => setSaid((await copy(link)) ? "Copied" : "Can't copy")}
+    >
+      {/* Both are there, so that the button keeps its width. */}
+      <span data-off={said !== ""}>Copy link</span>
+      <span role="status">{said}</span>
+    </button>
   );
 }
 
@@ -125,6 +186,7 @@ export function Detail({ t, takeFocus, onBack, onRemove }: Props) {
         <button id="recheck" disabled={gone || link} onClick={() => run("recheck")}>
           Check files
         </button>
+        <CopyLink link={d?.magnet ?? ""} />
         <button id="open-remove" disabled={gone} onClick={onRemove}>
           Remove
         </button>
@@ -133,11 +195,38 @@ export function Detail({ t, takeFocus, onBack, onRemove }: Props) {
       <p id="legend">{legend}</p>
       {d && (
         <>
+          {!link && (
+            <SpeedGraph
+              down={d.down_speeds}
+              up={d.up_speeds}
+              stepMs={d.speed_ms}
+              room={MAX_SPEEDS}
+            />
+          )}
           <Facts t={t} d={d} />
-          <h3>Files</h3>
-          <Files files={d.files} />
-          <h3>Peers</h3>
-          <Peers peers={d.peers} />
+          <Tabs
+            label="More about this torrent"
+            tabs={[
+              {
+                id: "files",
+                label: "Files",
+                count: d.files.length,
+                body: <Files files={d.files} />,
+              },
+              {
+                id: "peers",
+                label: "Peers",
+                count: d.peers.length,
+                body: <Peers peers={d.peers} />,
+              },
+              {
+                id: "trackers",
+                label: "Trackers",
+                count: d.trackers.length,
+                body: <Trackers t={t} d={d} />,
+              },
+            ]}
+          />
         </>
       )}
     </article>

@@ -56,7 +56,18 @@ export interface Detail {
   /** How much is held of each equal share of the pieces, in percent. */
   map: number[];
   private: boolean;
+  /** Hosts only, which of them is in use, and the seconds until it's asked again. */
   trackers: string[];
+  tracker: number;
+  ask_in: number;
+  /** Whether its peers may come from the DHT. */
+  dht: boolean;
+  /** Empty for a private torrent. */
+  magnet: string;
+  /** Bytes a second, oldest first, one reading each `speed_ms`. */
+  speed_ms: number;
+  down_speeds: number[];
+  up_speeds: number[];
   files: FileView[];
   peers: PeerView[];
 }

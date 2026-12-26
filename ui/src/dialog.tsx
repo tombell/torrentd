@@ -1,5 +1,5 @@
 import type { ComponentChildren } from "preact";
-import { useEffect, useRef } from "preact/hooks";
+import { useLayoutEffect, useRef } from "preact/hooks";
 
 interface Props {
   id: string;
@@ -13,7 +13,8 @@ interface Props {
 /** A modal form. It's open for as long as it's rendered. */
 export function Dialog({ id, title, onClose, onSubmit, children }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
-  useEffect(() => dialog.current?.showModal(), []);
+  // Before anyone can submit it: one that's closed before it opened would stay open.
+  useLayoutEffect(() => dialog.current?.showModal(), []);
   // The browser then gives the focus back, and tells `onClose`.
   const close = () => dialog.current?.close();
   return (

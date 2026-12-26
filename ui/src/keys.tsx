@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef } from "preact/hooks";
 
 import { Dialog } from "./dialog.tsx";
 
@@ -17,7 +17,8 @@ const HELP = [
 /** Runs the action of a key pressed anywhere but in a field or a dialog. */
 export function useKeys(actions: Record<string, () => void>) {
   const actionsRef = useRef(actions);
-  useEffect(() => {
+  // At once, so that nothing acts on what was there a frame ago.
+  useLayoutEffect(() => {
     actionsRef.current = actions;
   });
   useEffect(() => {

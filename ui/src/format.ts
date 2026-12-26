@@ -42,6 +42,12 @@ export function timeLeft(t: Torrent): string {
   return s < 172800 ? `${Math.round(s / 3600)} h left` : `${Math.round(s / 86400)} days left`;
 }
 
+/** Uploaded for each byte of the torrent, so that seeding data we had already counts as well. */
+export const ratio = (t: Torrent) => (t.total ? (t.uploaded / t.total).toFixed(2) : "");
+
+export const soon = (seconds: number) =>
+  seconds < 90 ? `${seconds} s` : `${Math.round(seconds / 60)} min`;
+
 /** A date, short enough for a column. This year's go without the year. */
 export function day(seconds: number, now = new Date()): string {
   const date = new Date(seconds * 1000);
