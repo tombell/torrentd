@@ -42,7 +42,9 @@ Choices worth knowing:
 - State is saved every minute, on completion and on exit, after the data is flushed. At the next start, saved pieces are trusted only if every file's size and time still match; everything else is hashed again. So a crash or `kill -9` never loses a verified piece.
 - The web server answers only to host names it knows, which stops DNS rebinding. Browsers sign in with a password (Argon2id), and each change needs a token from the session.
 - A browser can't change the download folder, addresses or host names, and can only add torrents under the download folder. Otherwise the password alone would let someone write anywhere on the machine. The command line can, with a token from the home folder.
-- `pkg/native` holds the only two C calls: who connected to a socket, and where this program is.
+- Memory is bounded over all torrents, not per torrent. Unfinished pieces share 32 MB, though each torrent may always have one. Sockets are read into one shared buffer, and an idle connection keeps none. Request and read-ahead windows start small and grow with a peer's speed.
+- macOS keeps freed memory in the process until others run short, so torrentd hands it back every 30 seconds.
+- `pkg/native` holds the only three C calls: who connected to a socket, where this program is, and giving freed memory back.
 
 ## Phases
 

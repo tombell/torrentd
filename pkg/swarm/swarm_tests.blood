@@ -1,6 +1,7 @@
 namespace swarm
 
 const PIECE: u64 = 40000
+const ROOMY: u64 = std.u64.MAX
 
 fn new_swarm(pieces: u64, seed: u64) -> Swarm {
     Swarm.new(PIECE, pieces * PIECE - 100, storage.Bitfield.new(pieces), seed)
@@ -29,11 +30,11 @@ test "the rarest piece is fetched first, and only from a peer that has it" {
     s.on_have(b, 1)
     s.on_choke(b, false)
     let asks: Vec<wire.Request> = []
-    s.fill(a, 0, PIPELINE, mut asks)
+    s.fill(a, 0, PIPELINE, ROOMY, mut asks)
     assert asks[0].piece == 2
     // Everything is asked of `a` already, so `b` only repeats what it has.
     let more: Vec<wire.Request> = []
-    s.fill(b, 0, PIPELINE, mut more)
+    s.fill(b, 0, PIPELINE, ROOMY, mut more)
     for r in more { assert r.piece != 2 }
 }
 
@@ -42,15 +43,15 @@ test "a choke or a lost peer frees its blocks for others" {
     let a = seeder(mut s)
     let b = seeder(mut s)
     let first: Vec<wire.Request> = []
-    s.fill(a, 0, PIPELINE, mut first)
+    s.fill(a, 0, PIPELINE, ROOMY, mut first)
     assert first.len() == 6
     s.remove_peer(a)
     let second: Vec<wire.Request> = []
-    s.fill(b, 0, PIPELINE, mut second)
+    s.fill(b, 0, PIPELINE, ROOMY, mut second)
     assert second.len() == 6
     s.on_choke(b, true)
     let third: Vec<wire.Request> = []
-    s.fill(b, 0, PIPELINE, mut third)
+    s.fill(b, 0, PIPELINE, ROOMY, mut third)
     assert third.is_empty()
 }
 
@@ -58,9 +59,9 @@ test "a budget limits how much is asked for" {
     let s = new_swarm(3, 1)
     let a = seeder(mut s)
     let asks: Vec<wire.Request> = []
-    s.fill(a, 0, 2, mut asks)
-    s.fill(a, 0, 0, mut asks)
-    s.fill(a, 0, 3, mut asks)
+    s.fill(a, 0, 2, ROOMY, mut asks)
+    s.fill(a, 0, 0, ROOMY, mut asks)
+    s.fill(a, 0, 3, ROOMY, mut asks)
     assert asks.len() == 5
 }
 
@@ -71,7 +72,7 @@ test "blocks nobody asked for are ignored" {
     let none: Vec<(u64, wire.Request)> = []
     assert s.on_block(a, 0, 0, some, 0, mut none) is .Ignored
     let asks: Vec<wire.Request> = []
-    s.fill(a, 0, PIPELINE, mut asks)
+    s.fill(a, 0, PIPELINE, ROOMY, mut asks)
     assert s.on_block(a, 999, 0, some, 0, mut none) is .Ignored
     assert s.on_block(a, asks[0].piece, 1, some, 0, mut none) is .Ignored
     assert s.on_block(a, asks[0].piece, 0, [], 0, mut none) is .Ignored
@@ -86,19 +87,58 @@ test "a bitfield of the wrong size or with stray bits is refused" {
     assert !s.on_have(a, 10)
 }
 
+test "a peer is asked for more as it delivers" {
+    let s = new_swarm(100, 1)
+    let a = seeder(mut s)
+    let asks: Vec<wire.Request> = []
+    let none: Vec<(u64, wire.Request)> = []
+    s.fill(a, 0, PIPELINE, ROOMY, mut asks)
+    assert asks.len() < PIPELINE / 2
+    let done: u64 = 0
+    while done < PIPELINE {
+        let r = asks[done]
+        let _ = s.on_block(a, r.piece, r.begin, block(r), 0, mut none)
+        done += 1
+        s.fill(a, 0, PIPELINE, ROOMY, mut asks)
+        assert asks.len() - done <= PIPELINE
+    }
+    assert asks.len() - done == PIPELINE
+}
+
+test "without room a torrent has one piece under way, and drops it when nobody sends it" {
+    let s = new_swarm(4, 1)
+    let a = s.add_peer()
+    s.on_have(a, 0)
+    s.on_choke(a, false)
+    let asks: Vec<wire.Request> = []
+    s.fill(a, 0, PIPELINE, 0, mut asks)
+    assert asks.len() == 3 && s.unfinished() == PIECE
+    let b = s.add_peer()
+    for i in 1..4 { s.on_have(b, i) }
+    s.on_choke(b, false)
+    let other: Vec<wire.Request> = []
+    s.fill(b, 2 * STALE_NS, PIPELINE, 0, mut other)
+    assert other.is_empty()
+    s.on_choke(a, true)
+    s.fill(b, STALE_NS - 1, PIPELINE, 0, mut other)
+    assert other.is_empty()
+    s.fill(b, STALE_NS, PIPELINE, 0, mut other)
+    assert !other.is_empty() && other[0].piece != 0 && s.unfinished() <= PIECE
+}
+
 test "a sole sender of bad data is dropped, and the piece is fetched again" {
     let s = new_swarm(1, 1)
     let a = seeder(mut s)
     let asks: Vec<wire.Request> = []
     let none: Vec<(u64, wire.Request)> = []
-    s.fill(a, 0, PIPELINE, mut asks)
+    s.fill(a, 0, PIPELINE, ROOMY, mut asks)
     let last = Block.Ignored
     for r in asks { last = s.on_block(a, r.piece, r.begin, block(r), 0, mut none) }
     assert last is .Finished { .. }
     assert s.on_bad(0, std.bytes.Bytes.new()) == [a]
     assert !s.is_done()
     let again: Vec<wire.Request> = []
-    s.fill(a, 0, PIPELINE, mut again)
+    s.fill(a, 0, PIPELINE, ROOMY, mut again)
     assert again.len() == asks.len()
 }
 
@@ -108,27 +148,27 @@ test "only the peer that spoiled a shared piece is blamed, and its other blocks 
     let bad = seeder(mut s)
     let asks: Vec<wire.Request> = []
     let none: Vec<(u64, wire.Request)> = []
-    s.fill(bad, 0, PIPELINE, mut asks)
+    s.fill(bad, 0, PIPELINE, ROOMY, mut asks)
     let junk: Vec<u8> = Vec.filled(wire.BLOCK, 99)
     // `bad` spoils the first block of both pieces, then chokes and leaves the rest to `good`.
     for r in asks { if r.begin == 0 { assert s.on_block(bad, r.piece, 0, junk, 0, mut none) is .Kept } }
     s.on_choke(bad, true)
     let first = asks[0].piece
     let rest: Vec<wire.Request> = []
-    s.fill(good, 0, PIPELINE, mut rest)
+    s.fill(good, 0, PIPELINE, ROOMY, mut rest)
     let send = Block.Ignored
     for r in rest { if r.piece == first { send = s.on_block(good, r.piece, r.begin, block(r), 0, mut none) } }
     assert send is .Finished { .. }
     if send is .Finished { data, .. } { assert s.on_bad(first, data.clone()) == [] }
     // Fetched again, whole and good, from `good`.
     let again: Vec<wire.Request> = []
-    s.fill(good, 0, PIPELINE, mut again)
+    s.fill(good, 0, PIPELINE, ROOMY, mut again)
     for r in again { send = s.on_block(good, r.piece, r.begin, block(r), 0, mut none) }
     assert send is .Finished { .. }
     assert s.on_good(first) == [bad]
     // The spoiled block of the other piece must be asked for again.
     let more: Vec<wire.Request> = []
-    s.fill(good, 0, PIPELINE, mut more)
+    s.fill(good, 0, PIPELINE, ROOMY, mut more)
     assert [r.begin for r in more] == [0]
 }
 
@@ -157,7 +197,7 @@ test "any order of peers, chokes, losses and bad pieces still finishes" (seed: u
             asks[id] = []
             assert seeder(mut s) == id
         }
-        s.fill(id, step, PIPELINE, mut asks[id])
+        s.fill(id, step * 5_000_000_000, PIPELINE, t.pick(3) * PIECE, mut asks[id])
         assert asks[id].len() <= PIPELINE
         if asks[id].is_empty() { continue }
         let r = asks[id][t.pick(asks[id].len())]

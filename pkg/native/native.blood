@@ -5,6 +5,8 @@ pub shareable extern service System {
     fn getpeername(fd: i32, @ptr mut addr: [u8], @ptr mut len: [u32]) -> i32 = "getpeername"
     // macOS only. Linux has a link at /proc/self/exe instead.
     fn executable_path(@ptr mut path: [u8], @ptr mut size: [u32]) -> i32 = "_NSGetExecutablePath"
+    // macOS only. Linux has `malloc_trim` instead.
+    fn relieve(zone: u64, goal: u64) -> u64 = "malloc_zone_pressure_relief"
 }
 
 /// The address in a `sockaddr` of `len` bytes, or `None` for a family other than IPv4 and IPv6.
@@ -28,6 +30,10 @@ pub fn peer_ip(fd: i32) -> Option<std.sys.IpAddr> needs { System } {
     if System.getpeername(fd, mut addr[0..128], mut len[0..1]) != 0 { return .None }
     read_sockaddr(addr[0..128], len[0].to_u64())
 }
+
+/// Gives freed memory back to the system, which `free` alone puts off until others run short.
+/// Answers how many bytes.
+pub fn free_unused() -> u64 needs { System } { System.relieve(0, 0) }
 
 /// The path this program was started from, which may be relative or a link.
 pub fn own_path() -> Option<str> needs { System } {

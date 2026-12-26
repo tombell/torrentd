@@ -5,10 +5,12 @@
 /// [[Swarm.on_checked]] the outcome. Peers are named by the slot [[Swarm.add_peer]] answers.
 namespace swarm
 
-/// Blocks asked of one peer at a time.
+/// The most blocks asked of one peer at a time. A new peer starts with `FIRST_WINDOW`, and gets one
+/// more for each block it sends.
 pub const PIPELINE: u64 = 64
-/// The most bytes held in unfinished pieces, though one piece is always allowed.
-const MAX_PARTIAL: u64 = 67_108_864
+const FIRST_WINDOW: u64 = 8
+/// An unfinished piece that nobody sent anything of for this long may make room for another.
+const STALE_NS: u64 = 30_000_000_000
 /// How many peers may be asked for one block once every piece left is under way.
 const ENDGAME_COPIES: u8 = 3
 /// The most rejected pieces kept to find out who spoiled them.
@@ -21,6 +23,7 @@ priv struct Peer {
     has: storage.Bitfield
     choking: bool = true
     inflight: Vec<wire.Request> = []
+    window: u64 = FIRST_WINDOW
     /// When this peer last sent a block, or was first asked for one.
     fed_at: u64 = 0
 }
@@ -35,6 +38,8 @@ priv struct Partial {
     /// Which peer sent each block.
     by: Vec<u64>
     checking: bool = false
+    /// When its last block came, or when it was started.
+    fed_at: u64
     /// Peers whose block in an earlier, rejected copy differs from this one.
     blamed: Vec<u64> = []
 }
@@ -75,6 +80,13 @@ pub fn Swarm.held(s: Swarm) -> view storage.Bitfield from { s } { s.held }
 pub fn Swarm.is_done(s: Swarm) -> bool { s.held.is_full() }
 
 priv fn size_of(s: Swarm, piece: u64) -> u64 { std.num.min(s.piece_len, s.total - piece * s.piece_len) }
+
+/// How many bytes the unfinished pieces take, with those being checked and stored.
+pub fn Swarm.unfinished(s: Swarm) -> u64 {
+    let n: u64 = 0
+    for p in s.partials { n += size_of(s, p.piece) }
+    n
+}
 
 /// How many bytes are still missing, counting whole pieces only.
 pub fn Swarm.left(s: Swarm) -> u64 {
@@ -181,10 +193,24 @@ priv fn open_block(s: Swarm, at: u64, id: u64, copies: u8) -> Option<wire.Reques
     .None
 }
 
+/// Gives up an unfinished piece that nobody is asked for and that got nothing for a while: the
+/// peers that had it left or choke us. Answers whether there was one.
+priv fn drop_stale(mut s: Swarm, now: u64) -> bool {
+    for at in 0..s.partials.len() {
+        let p = s.partials[at]
+        if p.checking || now - p.fed_at < STALE_NS { continue }
+        let asked = for n in p.asked { if n > 0 { break true } } else { false }
+        if asked { continue }
+        let _ = s.partials.try_remove(at)
+        return true
+    }
+    false
+}
+
 /// Starts the rarest piece that `id` has and nobody is fetching, breaking ties at random.
-priv fn start_piece(mut s: Swarm, id: u64) -> bool {
-    let busy: u64 = 0
-    for p in s.partials { busy += size_of(s, p.piece) }
+/// A torrent may always have one piece under way, and more while they fit in `room` bytes.
+priv fn start_piece(mut s: Swarm, id: u64, now: u64, room: u64) -> bool {
+    if !s.partials.is_empty() && room < s.piece_len && !drop_stale(mut s, now) { return false }
     let best: Option<u64> = .None
     let ties: u64 = 0
     for i in 0..s.held.len() {
@@ -200,7 +226,6 @@ priv fn start_piece(mut s: Swarm, id: u64) -> bool {
     }
     let .Some(piece) = best else { return false }
     let size = size_of(s, piece)
-    if busy > 0 && busy + size > MAX_PARTIAL { return false }
     let blocks = (size + wire.BLOCK - 1) / wire.BLOCK
     s.partials.push(Partial {
         piece,
@@ -209,6 +234,7 @@ priv fn start_piece(mut s: Swarm, id: u64) -> bool {
         got: Vec.filled(blocks, false),
         by: Vec.filled(blocks, NOBODY),
         left: blocks,
+        fed_at: now,
     })
     true
 }
@@ -216,11 +242,11 @@ priv fn start_piece(mut s: Swarm, id: u64) -> bool {
 /// Whether every missing piece is under way.
 priv fn is_endgame(s: Swarm) -> bool { s.held.count() + s.partials.len() == s.held.len() }
 
-priv fn pick(mut s: Swarm, id: u64) -> Option<wire.Request> {
+priv fn pick(mut s: Swarm, id: u64, now: u64, room: u64) -> Option<wire.Request> {
     for at in 0..s.partials.len() {
         if open_block(s, at, id, 0) is .Some(r) { return .Some(r) }
     }
-    if start_piece(mut s, id) { return open_block(s, s.partials.len() - 1, id, 0) }
+    if start_piece(mut s, id, now, room) { return open_block(s, s.partials.len() - 1, id, 0) }
     if is_endgame(s) {
         for at in 0..s.partials.len() {
             if open_block(s, at, id, ENDGAME_COPIES - 1) is .Some(r) { return .Some(r) }
@@ -230,11 +256,15 @@ priv fn pick(mut s: Swarm, id: u64) -> Option<wire.Request> {
 }
 
 /// Appends at most `most` requests to send `id` now, keeping up to [[PIPELINE]] outstanding.
-pub fn Swarm.fill(mut s: Swarm, id: u64, now: u64, most: u64, mut out: Vec<wire.Request>) {
+/// Pieces it starts may take `room` bytes, though a torrent with none under way gets one anyway.
+pub fn Swarm.fill(mut s: Swarm, id: u64, now: u64, most: u64, room: u64, mut out: Vec<wire.Request>) {
     if s.peers[id].choking { return }
     let start = out.len()
-    while out.len() - start < most && s.peers[id].inflight.len() < PIPELINE {
-        let .Some(r) = pick(mut s, id) else { return }
+    let before = s.unfinished()
+    while out.len() - start < most && s.peers[id].inflight.len() < s.peers[id].window {
+        let used = s.unfinished()
+        let left = if used > before { room - std.num.min(room, used - before) } else { room }
+        let .Some(r) = pick(mut s, id, now, left) else { return }
         let .Some(at) = partial_of(s, r.piece) else { return }
         s.partials[at].asked[r.begin / wire.BLOCK] += 1
         if s.peers[id].inflight.is_empty() { s.peers[id].fed_at = now }
@@ -251,6 +281,7 @@ pub fn Swarm.on_block(mut s: Swarm, id: u64, piece: u64, begin: u64, data: [u8],
     // Only what was asked for: this also proves the offsets are in range.
     if s.peers[id].inflight.len() == before { return .Ignored }
     s.peers[id].fed_at = now
+    s.peers[id].window = std.num.min(s.peers[id].window + 1, PIPELINE)
     let .Some(at) = partial_of(s, piece) else { return .Ignored }
     let block = begin / wire.BLOCK
     s.partials[at].asked[block] -= 1
@@ -258,6 +289,7 @@ pub fn Swarm.on_block(mut s: Swarm, id: u64, piece: u64, begin: u64, data: [u8],
     s.partials[at].data.copy_from_slice(begin, data, 0, data.len())
     s.partials[at].got[block] = true
     s.partials[at].left -= 1
+    s.partials[at].fed_at = now
     s.partials[at].by[block] = id
     if s.partials[at].asked[block] > 0 {
         for other in 0..s.peers.len() {
