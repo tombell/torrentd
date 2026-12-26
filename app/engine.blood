@@ -53,6 +53,8 @@ const SEARCH_NS: u64 = 900 * SECOND
 const EAGER_SEARCH_NS: u64 = 20 * SECOND
 /// Datagrams read in one turn.
 const MAX_DATAGRAMS: u64 = 200
+/// How soon a torrent that the disk failed is tried again, twice as long each time.
+const RETRY_NS: u64 = 30 * SECOND
 const SAVE_NODES_NS: u64 = 600 * SECOND
 const SAVE_NS: u64 = 60 * SECOND
 /// Cells in the picture of a torrent's pieces.
@@ -173,6 +175,9 @@ priv struct Torrent {
     forgetting: bool = false
     /// Whether to check everything on disk again once no disk job is under way.
     recheck: bool = false
+    /// When to try again after the disk failed, and how often it did since it last went well.
+    retry_at: Option<u64> = .None
+    disk_fails: u64 = 0
     error: str = ""
     swarm: swarm.Swarm
     known: Vec<Known> = []
@@ -817,11 +822,11 @@ priv fn find_torrent(e: Engine, hash: [u8; 20]) -> Option<u64> {
     .None
 }
 
-priv fn add_torrent(mut e: Engine, hub: Hub, move c: Content, move urls: Vec<str>, paused: bool) {
+priv fn add_torrent(mut e: Engine, hub: Hub, move c: Content, move urls: Vec<str>, paused: bool, known: bool) {
     if find_torrent(e, c.torrent.info_hash) is .Some(_) { return }
     // Whoever sent it checked the policy; this makes sure no private torrent gets by without that.
     e.torrents.push_linear(blank(c.torrent.info_hash, "", paused))
-    set_content(mut e, hub, e.torrents.len() - 1, move c, move urls)
+    set_content(mut e, hub, e.torrents.len() - 1, move c, move urls, !known)
 }
 
 /// A torrent of which only the hash is known.
@@ -830,7 +835,7 @@ priv fn blank(info_hash: [u8; 20], name: str, paused: bool) -> Torrent {
 }
 
 /// Gives torrent `t` its content, and has the disk look for what's there already.
-priv fn set_content(mut e: Engine, hub: Hub, t: u64, move c: Content, move urls: Vec<str>) {
+priv fn set_content(mut e: Engine, hub: Hub, t: u64, move c: Content, move urls: Vec<str>, make: bool) {
     let refused = c.torrent.private && urls.is_empty()
     e.seed += 1
     e.torrents[t].name = printable(c.torrent.name)
@@ -850,7 +855,7 @@ priv fn set_content(mut e: Engine, hub: Hub, t: u64, move c: Content, move urls:
         // No tracker is left to tell.
         e.torrents[t].announced = false
     } else {
-        scan_now(mut e, hub, t, false)
+        scan_now(mut e, hub, t, false, make)
     }
 }
 
@@ -875,23 +880,25 @@ priv fn adopt_torrent(mut e: Engine, hub: Hub, t: u64, move c: Content, move url
         e.node.forget(e.torrents[t].info_hash)
     }
     for k in mut e.torrents[t].known { k.next_at = now }
-    set_content(mut e, hub, t, move c, move urls)
+    set_content(mut e, hub, t, move c, move urls, true)
 }
 
-priv fn scan_now(mut e: Engine, hub: Hub, t: u64, fresh: bool) {
+priv fn scan_now(mut e: Engine, hub: Hub, t: u64, fresh: bool, make: bool) {
+    e.torrents[t].retry_at = .None
     e.torrents[t].state = .Checking
     e.torrents[t].error = ""
-    if lend(mut e, t) is .Some(content) { hub.queue_disk(.Scan { id: t, content: move content, fresh }) }
+    if lend(mut e, t) is .Some(content) { hub.queue_disk(.Scan { id: t, content: move content, fresh, make }) }
 }
 
 /// Does what the web server asks.
 priv fn on_command(mut e: Engine, hub: Hub, move c: Command, now: u64) needs { std.sys.Net, std.sys.Poll } {
     match move c {
-        .Add { content, urls, paused } => add_torrent(mut e, hub, move content, move urls, paused),
+        .Add { content, urls, paused, known } => add_torrent(mut e, hub, move content, move urls, paused, known),
         .Fetch { wanted, paused } => add_magnet(mut e, move wanted, paused),
         .Start { hash } => {
             if find_torrent(e, hash) is .Some(t) {
                 e.torrents[t].paused = false
+                e.torrents[t].disk_fails = 0
                 e.torrents[t].ask_at = now
                 let nothing = e.torrents[t].content is .None
                 if e.torrents[t].state == .Failed && nothing {
@@ -1003,6 +1010,7 @@ priv fn fail_torrent(mut e: Engine, t: u64, why: str, now: u64) needs { std.sys.
 /// Everything is on disk. Peers that still need something stay when we're seeding.
 priv fn finish_torrent(mut e: Engine, t: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
     e.torrents[t].state = .Done
+    e.torrents[t].disk_fails = 0
     // One found whole on disk was completed before, and trackers have heard.
     e.torrents[t].completed = e.torrents[t].downloaded > 0
     e.torrents[t].save_at = now
@@ -1122,6 +1130,7 @@ priv fn on_messages(mut e: Engine, hub: Hub, now: u64) needs { std.sys.Net, std.
             },
             .Stored { id, piece } => {
                 let guilty = e.torrents[id].swarm.on_good(piece)
+                e.torrents[id].disk_fails = 0
                 e.torrents[id].unsaved = true
                 ban(mut e, id, guilty, now)
                 for c in mut e.conns { if c.phase == .Open && c.torrent == id { wire.push_have(mut c.outbox, piece) } }
@@ -1136,7 +1145,13 @@ priv fn on_messages(mut e: Engine, hub: Hub, now: u64) needs { std.sys.Net, std.
             },
             .Saved { id } => e.torrents[id].saving = false,
             .Forgotten { id } => forget(mut e, id),
-            .DiskFailed { id, why } => fail_torrent(mut e, id, why, now),
+            .DiskFailed { id, why } => {
+                fail_torrent(mut e, id, why, now)
+                if e.torrents[id].content is .Some(_) && e.torrents[id].retry_at is .None {
+                    e.torrents[id].retry_at = .Some(now + (RETRY_NS << std.num.min(e.torrents[id].disk_fails, 5)))
+                    e.torrents[id].disk_fails += 1
+                }
+            },
             .Adopted { id, content, urls } => adopt_torrent(mut e, hub, id, move content, move urls, now),
             .Unfit { id, slot, gen } => {
                 e.torrents[id].adopting = false
@@ -1222,6 +1237,7 @@ priv fn on_tick(mut e: Engine, hub: Hub, now: u64) needs { std.sys.Net, std.sys.
         let telling = tor.completed && !tor.paused && tor.removing is .None
         let removing = tor.removing
         let recheck = tor.recheck
+        let retry = if tor.retry_at is .Some(at) { now >= at } else { false }
         let forgetting = tor.forgetting
         if tor.busy == 0 {
             if removing is .Some(delete) {
@@ -1234,7 +1250,9 @@ priv fn on_tick(mut e: Engine, hub: Hub, now: u64) needs { std.sys.Net, std.sys.
                 }
             } else if recheck {
                 e.torrents[t].recheck = false
-                scan_now(mut e, hub, t, true)
+                scan_now(mut e, hub, t, true, true)
+            } else if retry && !e.torrents[t].paused {
+                scan_now(mut e, hub, t, false, false)
             }
         }
         if leaving {

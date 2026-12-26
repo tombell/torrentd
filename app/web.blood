@@ -137,7 +137,7 @@ priv fn on_add(f: Front, hub: Hub, req: http.Request) -> http.Response needs { s
         if already(hub, hash) is .Some(no) { return no.clone() }
         save_torrent(hub.home, hash, req.body_bytes(), Choice { folder: folder.clone(), paused })?
         let name = printable(torrent.name)
-        hub.command(.Add { content: Content { root: folder, torrent }, urls, paused })
+        hub.command(.Add { content: Content { root: folder, torrent }, urls, paused, known: false })
         http.Response.json(201, Added { hash, name })
     } catch {
         metainfo.Refused { why } => refuse(422, "Refused: $why"),

@@ -37,8 +37,8 @@ pub struct DhtStart {
 /// Slow disk work. The engine never has more than a torrent's unfinished-piece limit queued.
 pub enum DiskJob {
     /// Finds what's already on disk. Unless `fresh`, saved state is trusted where the files haven't
-    /// changed since.
-    Scan { id: u64, content: Shared<Content>, fresh: bool }
+    /// changed since. With `make`, a folder that has gone missing is made again.
+    Scan { id: u64, content: Shared<Content>, fresh: bool, make: bool }
     /// Checks a finished piece and stores it if it's good.
     Store { id: u64, content: Shared<Content>, piece: u64, data: std.bytes.Bytes }
     /// Reads a block for the peer on connection `slot`, `gen`.
@@ -54,8 +54,9 @@ pub enum DiskJob {
 
 /// What the web server asks of the engine. One for an unknown torrent does nothing.
 pub enum Command {
-    /// `urls` are the trackers it may use.
-    Add { content: Content, urls: Vec<str>, paused: bool }
+    /// `urls` are the trackers it may use. `known` is for one that an earlier run had: if its folder
+    /// is missing, its drive may just not be connected yet.
+    Add { content: Content, urls: Vec<str>, paused: bool, known: bool }
     /// Finds the torrent that a magnet link names, then downloads it.
     Fetch { wanted: Wanted, paused: bool }
     /// Starts a paused torrent, and tries a failed one again.
