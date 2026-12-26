@@ -89,6 +89,28 @@ pub fn write(root: str, t: metainfo.Torrent, piece: u64, begin: u64, bytes: [u8]
     }
 }
 
+/// Deletes the torrent's files, and then the folders that leaves empty. Anything else in them stays,
+/// as does whatever isn't a plain file in plain folders.
+pub fn remove(root: str, t: metainfo.Torrent) needs { std.sys.Fs } {
+    let folders: Map<str, bool> = Map.new()
+    for f in t.files {
+        if f.pad { continue }
+        let path = safe_path(root, f.path, false) ?? { continue }
+        let found: Option<std.sys.Stat> = (try std.sys.Fs.lstat(path)).ok()
+        if found is .Some(s) && s.kind == .File { std.sys.Fs.remove(path) ?? () }
+        let parts = f.path.split("/")
+        let folder = ""
+        for i in 0..parts.len() - 1 {
+            folder = if i == 0 { parts[0].clone() } else { std.path.join(folder, parts[i]) }
+            folders.insert(folder.clone(), true)
+        }
+    }
+    // The longest first, so a folder comes after the ones inside it.
+    let order = folders.keys_view().to_vec()
+    order.sort_by { a, b => b.len().cmp(a.len()) }
+    for rel in order { std.sys.Fs.remove(std.path.join(root, rel)) ?? () }
+}
+
 /// What a file looked like, to tell later whether anything has touched it. A missing file is all 0.
 @derive(Copy, std.Eq, std.Json, std.Show)
 pub struct Stamp {

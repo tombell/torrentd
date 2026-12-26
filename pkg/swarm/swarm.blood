@@ -151,6 +151,9 @@ pub fn Swarm.on_choke(mut s: Swarm, id: u64, choking: bool) {
 /// Whether a peer has every piece, and so wants none from us.
 pub fn Swarm.is_seed(s: Swarm, id: u64) -> bool { s.peers[id].has.is_full() }
 
+/// How many pieces a peer has.
+pub fn Swarm.count(s: Swarm, id: u64) -> u64 { s.peers[id].has.count() }
+
 /// Whether a peer has any piece we lack.
 pub fn Swarm.wants(s: Swarm, id: u64) -> bool {
     let theirs = s.peers[id].has.as_bytes()

@@ -1,0 +1,39 @@
+/// The few things only the C library can tell: Blood's standard library has no call for them.
+namespace native
+
+pub shareable extern service System {
+    fn getpeername(fd: i32, @ptr mut addr: [u8], @ptr mut len: [u32]) -> i32 = "getpeername"
+    // macOS only. Linux has a link at /proc/self/exe instead.
+    fn executable_path(@ptr mut path: [u8], @ptr mut size: [u32]) -> i32 = "_NSGetExecutablePath"
+}
+
+/// The address in a `sockaddr` of `len` bytes, or `None` for a family other than IPv4 and IPv6.
+/// The two have different lengths, so the family number, which each system picks, isn't needed.
+pub fn read_sockaddr(b: [u8], len: u64) -> Option<std.sys.IpAddr> requires b.len() >= 28 {
+    if len == 16 {
+        let v4: [u8; 4] = [0; 4]
+        for i in 0..4 { v4[i] = b[4 + i] }
+        return .Some(.V4(std.sys.Ipv4Addr.from_octets(v4)))
+    }
+    if len != 28 { return .None }
+    let v6: [u8; 16] = [0; 16]
+    for i in 0..16 { v6[i] = b[8 + i] }
+    .Some(.V6(std.sys.Ipv6Addr.from_octets(v6)))
+}
+
+/// Who is connected to socket `fd`, or `None` when they've already gone.
+pub fn peer_ip(fd: i32) -> Option<std.sys.IpAddr> needs { System } {
+    let addr: [u8; 128] = [0; 128]
+    let len: [u32; 1] = [128]
+    if System.getpeername(fd, mut addr[0..128], mut len[0..1]) != 0 { return .None }
+    read_sockaddr(addr[0..128], len[0].to_u64())
+}
+
+/// The path this program was started from, which may be relative or a link.
+pub fn own_path() -> Option<str> needs { System } {
+    let path: [u8; 4096] = [0; 4096]
+    let size: [u32; 1] = [4096]
+    if System.executable_path(mut path[0..4096], mut size[0..1]) != 0 { return .None }
+    let len = for i in 0..4096 { if path[i] == 0 { break i } } else { return .None }
+    (try std.text.from_utf8_slice(path[0..len])).ok()
+}
