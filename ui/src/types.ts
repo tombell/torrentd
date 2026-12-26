@@ -24,6 +24,8 @@ export interface Torrent {
   peers: number;
   known_peers: number;
   tracker: string;
+  /** In seconds since 1970, or 0 when that isn't known. */
+  added: number;
 }
 
 export interface Snapshot {

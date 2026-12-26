@@ -42,4 +42,11 @@ export function timeLeft(t: Torrent): string {
   return s < 172800 ? `${Math.round(s / 3600)} h left` : `${Math.round(s / 86400)} days left`;
 }
 
+/** A date, short enough for a column. This year's go without the year. */
+export function day(seconds: number, now = new Date()): string {
+  const date = new Date(seconds * 1000);
+  const year = date.getFullYear() === now.getFullYear() ? undefined : "numeric";
+  return date.toLocaleDateString(undefined, { day: "numeric", month: "short", year });
+}
+
 export const joined = (...parts: (string | false | 0)[]) => parts.filter(Boolean).join(", ");

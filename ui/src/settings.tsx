@@ -8,6 +8,7 @@ interface Props {
   settings: Settings;
   onClose: () => void;
   onSignedOut: () => void;
+  onKeys: () => void;
 }
 
 const LIMITS = [
@@ -16,7 +17,7 @@ const LIMITS = [
   { id: "max_peers", label: "Most connections", min: 1, max: 2000 },
 ] as const;
 
-export function SettingsDialog({ settings, onClose, onSignedOut }: Props) {
+export function SettingsDialog({ settings, onClose, onSignedOut, onKeys }: Props) {
   const [next, setNext] = useState(settings);
   const [trackers, setTrackers] = useState(settings.private_trackers.join("\n"));
   const [error, setError] = useState("");
@@ -77,6 +78,9 @@ export function SettingsDialog({ settings, onClose, onSignedOut }: Props) {
           <footer>
             <button type="button" id="logout" onClick={leave}>
               Sign out
+            </button>
+            <button type="button" id="open-keys" onClick={onKeys}>
+              Shortcuts
             </button>
             <span />
             <button type="button" data-close onClick={close}>

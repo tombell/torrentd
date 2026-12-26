@@ -76,15 +76,19 @@ function Facts({ t, d }: { t: Torrent; d: Details }) {
 
 interface Props {
   t: Torrent;
+  /** Whether it takes the place of the list, and so of the focus. */
+  takeFocus: boolean;
   onBack: () => void;
   onRemove: () => void;
 }
 
-export function Detail({ t, onBack, onRemove }: Props) {
+export function Detail({ t, takeFocus, onBack, onRemove }: Props) {
   const d = useDetail(t.hash);
   const [error, setError] = useState("");
   const name = useRef<HTMLHeadingElement>(null);
-  useEffect(() => name.current?.focus({ preventScroll: true }), []);
+  // Only as it opens: later the user may have gone elsewhere.
+  // oxlint-disable-next-line react/exhaustive-deps
+  useEffect(() => void (takeFocus && name.current?.focus({ preventScroll: true })), []);
   const run = async (verb: "start" | "pause" | "recheck") => {
     setError("");
     try {
@@ -103,7 +107,7 @@ export function Detail({ t, onBack, onRemove }: Props) {
   return (
     <article id="one" class={t.state}>
       <button id="back" onClick={onBack}>
-        Back to the list
+        Close
       </button>
       <h2 id="name" ref={name} tabindex={-1}>
         {t.name}

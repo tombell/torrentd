@@ -1,16 +1,20 @@
-/* A paper ledger: ink on a pale green-grey sheet, ruled lines, and colour only where it means something. */
+/* A paper ledger: ink on a pale green-grey sheet, ruled lines, and colour only where it means
+   something. At night the sheet is dark and the ink pale. */
 :root {
-  color-scheme: light;
+  color-scheme: light dark;
   --sheet: #f3f4ee;
   --raised: #fcfcf9;
+  --hover: #eaece2;
+  --chosen: #dfe5d8;
   --ink: #1c211b;
   --soft: #5a6257;
   --rule: #d3d7ca;
+  --edge: #aeb4a4;
+  --track: #dde0d4;
   --down: #1a5fae;
   --seed: #23714a;
   --wait: #8a5a00;
   --bad: #ad2b1f;
-  --track: #dde0d4;
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   font:
     16px/1.45 "Avenir Next",
@@ -18,11 +22,26 @@
     "Noto Sans",
     sans-serif;
 }
+@media (prefers-color-scheme: dark) {
+  :root {
+    --sheet: #151915;
+    --raised: #1d221d;
+    --hover: #232923;
+    --chosen: #2d372e;
+    --ink: #e6e9df;
+    --soft: #a2aa9b;
+    --rule: #323931;
+    --edge: #596256;
+    --track: #3b443a;
+    --down: #74aeee;
+    --seed: #63bd8c;
+    --wait: #d8a548;
+    --bad: #f0897b;
+  }
+}
+
 * {
   box-sizing: border-box;
-}
-[hidden] {
-  display: none !important;
 }
 html,
 body {
@@ -59,6 +78,12 @@ h3 {
   font-size: 1rem;
   margin: 1.75rem 0 0.35rem;
 }
+dt {
+  color: var(--soft);
+}
+kbd {
+  font: 0.875rem var(--mono);
+}
 button,
 input,
 select,
@@ -67,7 +92,7 @@ textarea {
   color: inherit;
 }
 button {
-  border: 1px solid #aeb4a4;
+  border: 1px solid var(--edge);
   background: var(--raised);
   border-radius: 4px;
   padding: 0.45rem 0.85rem;
@@ -85,7 +110,11 @@ button.main {
 button.danger {
   background: var(--bad);
   border-color: var(--bad);
-  color: #fff;
+  color: var(--raised);
+}
+button.plain {
+  border-color: transparent;
+  background: none;
 }
 button:disabled {
   opacity: 0.5;
@@ -102,10 +131,16 @@ input:not([type="checkbox"], [type="file"]),
 select,
 textarea {
   width: 100%;
-  border: 1px solid #aeb4a4;
+  border: 1px solid var(--edge);
   border-radius: 4px;
   background: var(--raised);
   padding: 0.45rem 0.6rem;
+}
+input[type="checkbox"] {
+  width: 1.1rem;
+  height: 1.1rem;
+  margin: 0;
+  accent-color: var(--ink);
 }
 .error {
   color: var(--bad);
@@ -113,6 +148,27 @@ textarea {
 .hint {
   color: var(--soft);
   font-size: 0.875rem;
+}
+.numbers {
+  font: 0.8rem var(--mono);
+  color: var(--soft);
+}
+
+.downloading {
+  --tone: var(--down);
+}
+.seeding,
+.done {
+  --tone: var(--seed);
+}
+.fetching,
+.checking,
+.paused,
+.removing {
+  --tone: var(--wait);
+}
+.failed {
+  --tone: var(--bad);
 }
 
 #login {
@@ -152,9 +208,6 @@ header {
   gap: 0.5rem;
   align-items: baseline;
 }
-dt {
-  color: var(--soft);
-}
 #rates dd {
   font: 0.9rem var(--mono);
   min-width: 9ch;
@@ -164,111 +217,246 @@ nav {
   display: flex;
   gap: 0.5rem;
 }
-#offline {
+#offline,
+#notice {
   background: var(--bad);
-  color: #fff;
+  color: var(--raised);
   padding: 0.4rem 1.25rem;
+}
+#notice {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 1rem;
+}
+#notice button {
+  color: var(--ink);
 }
 main {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(22rem, 34rem);
+  grid-template-columns: minmax(0, 1fr);
 }
-#list,
-#detail {
+main.picked {
+  grid-template-columns: minmax(0, 1fr) minmax(22rem, 32rem);
+}
+
+#list {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  container-type: inline-size;
+}
+#tools {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0 1.25rem;
+  height: 3.75rem;
+  flex: none;
+}
+#groups,
+#selected {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  flex: 1;
+  min-width: 0;
+}
+#selected {
+  gap: 0.5rem;
+}
+#selected span {
+  font-weight: 600;
+  margin-right: 0.5rem;
+}
+#groups button {
+  border-color: transparent;
+  background: none;
+  padding: 0.35rem 0.6rem;
+}
+#groups button:hover {
+  background: var(--hover);
+}
+#groups button[aria-pressed="true"] {
+  background: var(--ink);
+  color: var(--raised);
+}
+#groups span {
+  font: 0.8rem var(--mono);
+  opacity: 0.75;
+}
+#find {
+  display: flex;
+  gap: 0.5rem;
+  width: 14rem;
+}
+#sort {
+  display: none;
+}
+
+#scroll {
+  flex: 1;
   min-height: 0;
   overflow-y: auto;
 }
-#detail {
-  border-left: 1px solid var(--rule);
-  background: var(--raised);
-  padding: 1.25rem 1.5rem 2.5rem;
+table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  table-layout: fixed;
 }
-#none {
-  color: var(--soft);
-}
-
-#tools {
-  display: flex;
-  gap: 0.5rem;
-  padding: 0.75rem 1.25rem;
+th {
   position: sticky;
   top: 0;
-  background: var(--sheet);
   z-index: 1;
-  border-bottom: 1px solid var(--rule);
-}
-#tools select {
-  width: auto;
-}
-#rows button {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 0.15rem 1rem;
-  width: 100%;
+  background: var(--sheet);
+  border: solid var(--rule);
+  border-width: 1px 0;
+  padding: 0;
   text-align: left;
-  white-space: normal;
+  font-weight: 400;
+}
+th button {
+  width: 100%;
+  text-align: inherit;
   border: 0;
-  border-bottom: 1px solid var(--rule);
   border-radius: 0;
   background: none;
-  padding: 0.7rem 1.25rem 0.75rem;
+  color: var(--soft);
+  font-size: 0.875rem;
+  padding: 0.3rem 0.5rem;
 }
-#rows button:hover {
-  background: #eaece2;
+th button:hover {
+  color: var(--ink);
 }
-#rows button[aria-current="true"] {
+th button:focus-visible,
+.name button:focus-visible {
+  outline-offset: -3px;
+}
+[aria-sort="ascending"] button,
+[aria-sort="descending"] button {
+  color: var(--ink);
+  font-weight: 600;
+}
+[aria-sort="ascending"] button::after {
+  content: " ↑";
+}
+[aria-sort="descending"] button::after {
+  content: " ↓";
+}
+th.pick {
+  width: 3.1rem;
+}
+th.progress {
+  width: 11.5rem;
+}
+th.size,
+th.added {
+  width: 5.75rem;
+}
+th.down,
+th.up {
+  width: 6.5rem;
+}
+th.added {
+  padding-right: 0.75rem;
+  width: 7rem;
+}
+.size,
+.down,
+.up,
+.added {
+  text-align: right;
+}
+
+#rows tr {
+  cursor: default;
+}
+#rows tr:hover {
+  background: var(--hover);
+}
+#rows tr[data-open="true"] {
   background: var(--raised);
   box-shadow: inset 4px 0 var(--ink);
 }
-#rows button:focus-visible {
-  outline-offset: -3px;
+#rows tr[data-selected="true"] {
+  background: var(--chosen);
 }
-.title {
-  font-weight: 600;
+td {
+  border-bottom: 1px solid var(--rule);
+  padding: 0 0.5rem;
+  height: 2.85rem;
+}
+.pick {
+  padding: 0;
+}
+.pick label {
+  display: grid;
+  place-items: center end;
+  height: 100%;
+  padding: 0 0.5rem 0 1.25rem;
+}
+td.pick label {
+  height: 2.8rem;
+}
+th.name button {
+  padding-left: 0.5rem;
+}
+td.name {
+  padding: 0;
+}
+.name button {
+  display: block;
+  width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
 }
-.state,
-.numbers:last-child {
-  justify-self: end;
-}
-.state {
-  font-size: 0.9rem;
-  color: var(--tone);
+#rows .name button {
+  border: 0;
+  border-radius: 0;
+  background: none;
+  text-align: left;
+  font-weight: 600;
+  padding: 0.65rem 0.5rem;
 }
 .bar {
-  grid-column: 1 / -1;
-  height: 5px;
+  display: block;
+  height: 4px;
   background: var(--track);
-  margin: 0.3rem 0 0.2rem;
 }
 .bar i {
   display: block;
   height: 100%;
   background: var(--tone);
 }
-.numbers {
+.state {
+  display: block;
+  font-size: 0.825rem;
+  line-height: 1.2;
+  margin-top: 0.3rem;
+  color: var(--tone);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+td.size,
+td.down,
+td.up,
+td.added {
   font: 0.8rem var(--mono);
   color: var(--soft);
+  white-space: nowrap;
 }
-.downloading {
-  --tone: var(--down);
+td.added {
+  padding-right: 1.25rem;
 }
-.seeding,
-.done {
-  --tone: var(--seed);
+td.down {
+  color: var(--down);
 }
-.fetching,
-.checking,
-.paused,
-.removing {
-  --tone: var(--wait);
-}
-.failed {
-  --tone: var(--bad);
+td.up {
+  color: var(--seed);
 }
 #empty {
   padding: 3rem 1.25rem;
@@ -276,8 +464,40 @@ main {
   max-width: 34rem;
 }
 
+@container (max-width: 55rem) {
+  .added {
+    display: none;
+  }
+  th.up {
+    width: 7.25rem;
+  }
+  td.up,
+  th.up button {
+    padding-right: 1.25rem;
+  }
+}
+@container (max-width: 42rem) {
+  .size {
+    display: none;
+  }
+  #find {
+    width: 9rem;
+  }
+}
+
+#detail {
+  min-height: 0;
+  overflow-y: auto;
+  border-left: 1px solid var(--rule);
+  background: var(--raised);
+  padding: 1.25rem 1.5rem 2.5rem;
+}
+#one {
+  display: flow-root;
+}
 #back {
-  display: none;
+  float: right;
+  margin: -0.25rem 0 0.5rem 1rem;
 }
 #status {
   color: var(--tone);
@@ -298,15 +518,20 @@ main {
   font-size: 0.875rem;
   color: var(--soft);
   margin-top: 0.4rem;
+  min-height: 1.45em;
 }
-#facts > div {
-  display: contents;
-}
-#facts {
+#facts,
+.pairs {
   display: grid;
   grid-template-columns: max-content minmax(0, 1fr);
   gap: 0.3rem 1.25rem;
+}
+#facts {
   margin-top: 1.25rem;
+}
+#facts > div,
+.pairs > div {
+  display: contents;
 }
 #facts dd {
   overflow-wrap: anywhere;
@@ -318,13 +543,10 @@ main {
   gap: 0 1rem;
   padding: 0.4rem 0;
   border-top: 1px solid var(--rule);
+  font-size: 0.925rem;
 }
 #files span:first-child {
   overflow-wrap: anywhere;
-}
-#files li,
-#peers li {
-  font-size: 0.925rem;
 }
 #files .numbers,
 #peers .numbers {
@@ -346,13 +568,9 @@ dialog {
   max-height: calc(100% - 2rem);
 }
 dialog::backdrop {
-  background: rgb(28 33 27 / 0.45);
+  background: rgb(12 15 12 / 0.5);
 }
 dialog form {
-  display: grid;
-  gap: 0.45rem;
-}
-.field {
   display: grid;
   gap: 0.45rem;
 }
@@ -365,24 +583,24 @@ dialog label:not(:first-of-type) {
 dialog footer {
   display: flex;
   justify-content: flex-end;
+  flex-wrap: wrap;
   gap: 0.5rem;
   margin-top: 1rem;
 }
 dialog footer span {
   flex: 1;
 }
+.field {
+  display: grid;
+  gap: 0.45rem;
+}
 .check {
   display: flex;
   gap: 0.6rem;
   align-items: center;
 }
-.check input {
-  width: 1.1rem;
-  height: 1.1rem;
-  accent-color: var(--ink);
-}
 .drop {
-  border: 2px dashed #aeb4a4;
+  border: 2px dashed var(--edge);
   border-radius: 4px;
   padding: 1.35rem 1rem;
   text-align: center;
@@ -403,6 +621,12 @@ dialog footer span {
   font-size: 0.875rem;
   overflow-wrap: anywhere;
 }
+#remove-names {
+  display: grid;
+  gap: 0.25rem;
+  overflow-wrap: anywhere;
+  margin-bottom: 0.5rem;
+}
 #dropping {
   position: fixed;
   inset: 0.75rem;
@@ -410,13 +634,21 @@ dialog footer span {
   place-items: center;
   font-size: 1.75rem;
   font-weight: 700;
-  background: rgb(243 244 238 / 0.93);
+  background: color-mix(in srgb, var(--sheet) 93%, transparent);
   border: 3px dashed var(--ink);
   z-index: 5;
   pointer-events: none;
 }
 
 @media (max-width: 52rem) {
+  button {
+    min-height: 2.75rem;
+  }
+  input,
+  select,
+  textarea {
+    font-size: 16px;
+  }
   header {
     flex-wrap: wrap;
     gap: 0.5rem 0.75rem;
@@ -440,35 +672,124 @@ dialog footer span {
     font-size: 0.8rem;
     min-width: 8ch;
   }
-  main {
+
+  main.picked {
     grid-template-columns: minmax(0, 1fr);
-  }
-  #tools,
-  #rows button {
-    padding-left: 1rem;
-    padding-right: 1rem;
-  }
-  #detail {
-    display: none;
-    border: 0;
-    padding: 1rem 1rem 2.5rem;
-  }
-  .picked > #detail {
-    display: block;
   }
   .picked > #list {
     display: none;
   }
+  #detail {
+    border: 0;
+    padding: 1rem 1rem 2.5rem;
+  }
   #back {
+    margin-top: 0;
+  }
+
+  #tools {
+    flex-direction: column-reverse;
+    align-items: stretch;
+    gap: 0.6rem;
+    height: auto;
+    padding: 0.75rem 1rem 0.6rem;
+    border-bottom: 1px solid var(--rule);
+  }
+  #find {
+    width: 100%;
+  }
+  #sort {
     display: block;
-    margin-bottom: 1rem;
+    width: auto;
   }
-  input,
-  select,
-  textarea {
-    font-size: 16px;
+  #groups {
+    overflow-x: auto;
+    margin: 0 -1rem;
+    padding: 0 1rem;
+    scrollbar-width: none;
   }
-  button {
+  #groups,
+  #selected {
     min-height: 2.75rem;
+  }
+  #selected {
+    gap: 0.35rem;
+  }
+  #selected span {
+    flex: 1;
+    margin: 0;
+  }
+  #selected button {
+    padding: 0.45rem 0.65rem;
+  }
+
+  /* Each row becomes a card of three lines. */
+  table,
+  tbody {
+    display: block;
+  }
+  thead {
+    display: none;
+  }
+  #rows tr {
+    display: grid;
+    grid-template: "pick name name name" auto "pick bar bar bar" auto "pick size down up" auto / 3rem 1fr auto auto;
+    column-gap: 0.75rem;
+    padding: 0.35rem 1rem 0.6rem 0;
+    border-bottom: 1px solid var(--rule);
+  }
+  td {
+    height: auto;
+    border: 0;
+    padding: 0;
+  }
+  td.pick {
+    grid-area: pick;
+  }
+  td.pick label {
+    height: 100%;
+    padding: 0;
+    place-items: center;
+  }
+  td.name {
+    grid-area: name;
+  }
+  #rows .name button {
+    min-height: 0;
+    padding: 0.35rem 0;
+  }
+  td.progress {
+    grid-area: bar;
+  }
+  td.size {
+    grid-area: size;
+    display: block;
+    text-align: left;
+    min-height: 1.45em;
+    margin-top: 0.15rem;
+  }
+  td.down {
+    grid-area: down;
+    margin-top: 0.15rem;
+  }
+  td.up {
+    grid-area: up;
+    margin-top: 0.15rem;
+  }
+  td.added {
+    display: none;
+  }
+  /* The columns have no headings here. */
+  td.down:not(:empty)::before {
+    content: "down ";
+  }
+  td.up:not(:empty)::before {
+    content: "up ";
+  }
+  #rows td.up {
+    padding: 0;
+  }
+  td.down:has(+ td.up:empty) {
+    grid-column: down / up;
   }
 }
