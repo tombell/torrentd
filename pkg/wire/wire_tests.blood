@@ -1,0 +1,47 @@
+namespace wire
+
+test "messages written are read back, one at a time, only once whole" {
+    let out = std.bytes.Bytes.new()
+    let ask = Request { piece: 70000, begin: 16384, len: 100 }
+    push_interested(mut out, true)
+    push_have(mut out, 5)
+    push_keep_alive(mut out)
+    push_bitfield(mut out, [255, 128])
+    push_request(mut out, ask)
+    push_cancel(mut out, ask)
+    let got: Vec<Message> = []
+    let at: u64 = 0
+    while read(out, at, 1000)? is .Some((msg, next)) {
+        // A message short by one byte is never reported.
+        assert read(out.view_of()[0..next - 1], at, 1000)? is .None
+        got.push(msg)
+        at = next
+    }
+    assert at == out.len()
+    assert got == [.Interested, .Have { piece: 5 }, .KeepAlive, .Bitfield { from: 23, to: 25 }, .Request { ask }, .Cancel { ask }]
+}
+
+test "a handshake is refused at its first wrong byte" {
+    let out = std.bytes.Bytes.new()
+    let h = Handshake { info_hash: [3; 20], peer_id: [4; 20] }
+    push_handshake(mut out, h)
+    assert out.len() == HANDSHAKE_LEN
+    assert read_handshake(out)? == .Some(h)
+    assert read_handshake(out.view_of()[0..30])? is .None
+    assert (try read_handshake(std.bytes.of_str("GET"))) is .Err(_)
+}
+
+test "oversized and misshapen messages are refused" {
+    assert (try read([0, 1, 0, 0], 0, 1000)) is .Err(_)
+    assert (try read([0, 0, 0, 2, 0, 0], 0, 1000)) is .Err(_)
+    assert (try read([0, 0, 0, 1, 4], 0, 1000)) is .Err(_)
+}
+
+test "arbitrary bytes never trap the reader" (_seed: u64, mut t: std.Tape) {
+    let b = t.vec(40) { mut t => if t.bool() { 0 } else { t.pick(20).to_u8() } }
+    let at: u64 = 0
+    while (try read(b, at, 64)) is .Ok(.Some((_, next))) {
+        assert next > at && next <= b.len()
+        at = next
+    }
+}

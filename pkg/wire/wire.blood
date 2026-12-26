@@ -1,0 +1,139 @@
+/// The peer protocol (BEP 3): handshakes and messages, read from and written to byte buffers.
+namespace wire
+
+/// The block size every client requests.
+pub const BLOCK: u64 = 16384
+pub const HANDSHAKE_LEN: u64 = 68
+const PROTOCOL: str = "\u{13}BitTorrent protocol"
+
+/// A peer that isn't speaking the protocol.
+@derive(std.Eq, std.Show)
+pub struct Bad { pub why: str }
+
+@derive(Copy, std.Eq)
+pub struct Handshake {
+    pub info_hash: [u8; 20]
+    pub peer_id: [u8; 20]
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Request {
+    pub piece: u64
+    pub begin: u64
+    pub len: u64
+}
+
+/// One message. `from..to` is where its payload lies in the buffer it was read from.
+@derive(Copy, std.Eq, std.Show)
+pub enum Message {
+    KeepAlive
+    Choke
+    Unchoke
+    Interested
+    NotInterested
+    Have { piece: u64 }
+    Bitfield { from: u64, to: u64 }
+    Request { ask: Request }
+    Piece { piece: u64, begin: u64, from: u64, to: u64 }
+    Cancel { ask: Request }
+    /// A message from an extension torrentd doesn't use.
+    Other { id: u8 }
+}
+
+pub fn push_handshake(mut out: std.bytes.Bytes, h: Handshake) {
+    out.push_str(PROTOCOL)
+    for _ in 0..8 { out.push_byte(0) }
+    out.push_bytes(h.info_hash)
+    out.push_bytes(h.peer_id)
+}
+
+/// The handshake at the start of `b`, or `None` until all of it has come. Fails as soon as the
+/// bytes can't be one.
+pub fn read_handshake(b: [u8]) -> Option<Handshake> fails { Bad } {
+    let want = std.bytes.of_str(PROTOCOL)
+    let n = std.num.min(b.len(), want.len())
+    if b[0..n] != want.view_of()[0..n] { fail Bad { why: "not BitTorrent" } }
+    if b.len() < HANDSHAKE_LEN { return .None }
+    let h = Handshake { info_hash: [0; 20], peer_id: [0; 20] }
+    for i in 0..20 {
+        h.info_hash[i] = b[28 + i]
+        h.peer_id[i] = b[48 + i]
+    }
+    .Some(h)
+}
+
+fn u32_at(b: [u8], at: u64) -> u64 {
+    (b[at].to_u64() << 24) | (b[at + 1].to_u64() << 16) | (b[at + 2].to_u64() << 8) | b[at + 3].to_u64()
+}
+
+/// The message at `at` in `b` and the offset after it, or `None` until all of it has come.
+/// `max_len` bounds what a peer may make us buffer.
+pub fn read(b: [u8], at: u64, max_len: u64) -> Option<(Message, u64)> fails { Bad } {
+    if b.len() - at < 4 { return .None }
+    let len = u32_at(b, at)
+    if len > max_len { fail Bad { why: "message too long" } }
+    let from = at + 4
+    if b.len() - from < len { return .None }
+    let to = from + len
+    if len == 0 { return .Some((.KeepAlive, to)) }
+    let id = b[from]
+    let body = from + 1
+    let size = len - 1
+    let ok = match id {
+        0 | 1 | 2 | 3 => size == 0,
+        4 => size == 4,
+        6 | 8 => size == 12,
+        7 => size >= 8,
+        _ => true,
+    }
+    if !ok { fail Bad { why: "message $id has the wrong length" } }
+    let msg: Message = match id {
+        0 => .Choke,
+        1 => .Unchoke,
+        2 => .Interested,
+        3 => .NotInterested,
+        4 => .Have { piece: u32_at(b, body) },
+        5 => .Bitfield { from: body, to },
+        6 => .Request { ask: read_request(b, body) },
+        7 => .Piece { piece: u32_at(b, body), begin: u32_at(b, body + 4), from: body + 8, to },
+        8 => .Cancel { ask: read_request(b, body) },
+        _ => .Other { id },
+    }
+    .Some((msg, to))
+}
+
+priv fn read_request(b: [u8], at: u64) -> Request {
+    Request { piece: u32_at(b, at), begin: u32_at(b, at + 4), len: u32_at(b, at + 8) }
+}
+
+/// Writes a message that is only its id: choke 0, unchoke 1, interested 2, not interested 3.
+priv fn push_bare(mut out: std.bytes.Bytes, id: u8) {
+    out.push_u32_be(1)
+    out.push_byte(id)
+}
+
+pub fn push_keep_alive(mut out: std.bytes.Bytes) { out.push_u32_be(0) }
+pub fn push_interested(mut out: std.bytes.Bytes, yes: bool) { push_bare(mut out, if yes { 2 } else { 3 }) }
+
+pub fn push_have(mut out: std.bytes.Bytes, piece: u64) {
+    out.push_u32_be(5)
+    out.push_byte(4)
+    out.push_u32_be(piece.to_u32())
+}
+
+pub fn push_bitfield(mut out: std.bytes.Bytes, bits: [u8]) {
+    out.push_u32_be((bits.len() + 1).to_u32())
+    out.push_byte(5)
+    out.push_bytes(bits)
+}
+
+priv fn push_ask(mut out: std.bytes.Bytes, id: u8, r: Request) {
+    out.push_u32_be(13)
+    out.push_byte(id)
+    out.push_u32_be(r.piece.to_u32())
+    out.push_u32_be(r.begin.to_u32())
+    out.push_u32_be(r.len.to_u32())
+}
+
+pub fn push_request(mut out: std.bytes.Bytes, r: Request) { push_ask(mut out, 6, r) }
+pub fn push_cancel(mut out: std.bytes.Bytes, r: Request) { push_ask(mut out, 8, r) }
