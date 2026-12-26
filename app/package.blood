@@ -5,6 +5,9 @@ Package {
     deps: [
         Dep { name: "metainfo" }
         Dep { name: "storage" }
+        Dep { name: "swarm" }
+        Dep { name: "tracker" }
+        Dep { name: "wire" }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

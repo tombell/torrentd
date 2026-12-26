@@ -1,0 +1,34 @@
+/// What torrentd refuses to do for a torrent, whatever the torrent says.
+namespace torrentd
+
+pub struct Policy {
+    /// Lets trackers and peers be on this machine or a private network. For tests.
+    pub allow_local: bool = false
+    /// Hosts of the private trackers that accept this client.
+    pub private_trackers: Vec<str> = []
+}
+
+/// Whether torrentd may connect to `ip`. A torrent, a tracker or a DNS record can name any
+/// address, so without this a stranger could aim requests at services on the local network.
+pub fn Policy.may_reach(p: Policy, ip: std.sys.IpAddr) -> bool { p.allow_local || !http.is_private(ip.text()) }
+
+/// The host in a tracker URL, in lower case, without its port.
+pub fn host_of(url: str) -> str {
+    let u = std.url.parse(url) ?? { return "" }
+    std.text.lower(u.host)
+}
+
+/// The trackers `t` may use, best first. A private torrent gets only the trackers named in the
+/// policy, and is refused when it has none of them.
+pub fn Policy.trackers(p: Policy, t: metainfo.Torrent) -> Vec<str> fails { metainfo.Refused } {
+    let out: Vec<str> = []
+    for tier in t.trackers {
+        for url in tier {
+            if !t.private || p.private_trackers.contains(host_of(url)) { out.push(url.clone()) }
+        }
+    }
+    if t.private && out.is_empty() {
+        fail metainfo.Refused { why: "private torrent: allow its tracker with --private-tracker HOST once you know it accepts torrentd" }
+    }
+    out
+}

@@ -1,27 +1,21 @@
-/// The HTTP side: a status page, its JSON, live updates, and one command.
+/// The HTTP side: a status page, its JSON and live updates.
 namespace torrentd
 
 const PAGE: str = """
     <!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width">
-    <title>torrentd spike</title><h1>torrentd spike</h1><pre id=s>connecting</pre>
-    <button onclick="fetch('/api/hash',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({mib:512})})">Hash 512 MiB</button>
+    <title>torrentd</title><h1>torrentd</h1><pre id=s style="white-space:pre-wrap;overflow-wrap:anywhere">connecting</pre>
     <script>new EventSource('/api/events').onmessage=e=>{s.textContent=JSON.stringify(JSON.parse(e.data),null,2)}</script>
     """
 
 const HOME: u32 = 1
 const STATUS: u32 = 2
 const EVENTS: u32 = 3
-const HASH: u32 = 4
-
-@derive(Copy, std.Json)
-priv struct HashAsk { mib: u64 }
 
 pub layer Web(hub: view Hub): http.Exchange needs { http.SseHub } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", HOME)?
         b.add(.Get, "/api/status", STATUS)?
         b.add_stream(.Get, "/api/events", EVENTS)?
-        b.add(.Post, "/api/hash", HASH)?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -33,18 +27,6 @@ pub layer Web(hub: view Hub): http.Exchange needs { http.SseHub } {
                 http.SseHub.subscribe(meta.conn_id, TOPIC)
                 http.SseHub.push_to(meta.conn_id, http.SseFrame.data(std.json.encode(hub.read())))
                 .Sse { head: http.ResponseHead.sse(), config: http.SseConfig { heartbeat_ms: 15000 } }
-            },
-            HASH => {
-                let ask = req.json<HashAsk>() ?? HashAsk { mib: 0 }
-                let mib = ask.mib
-                if mib == 0 || mib > MAX_HASH_MIB {
-                    return .Reply(http.Response.error_json(400, "bad_mib", "mib must be 1 to $MAX_HASH_MIB"))
-                }
-                if hub.submit(.Hash(mib)) {
-                    .Reply(http.Response.status_json(202))
-                } else {
-                    .Reply(http.Response.error_json(503, "busy", "the engine is busy"))
-                }
             },
             _ => .Reply(http.Response.status(404)),
         }

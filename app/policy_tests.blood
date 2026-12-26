@@ -1,0 +1,21 @@
+namespace torrentd
+
+test "addresses on this machine or a private network are off limits" {
+    let p = Policy {}
+    for ip in ["127.0.0.1", "10.0.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "224.0.0.1", "::1", "fe80::1", "fd00::1", "::ffff:127.0.0.1"] {
+        assert !p.may_reach(std.sys.IpAddr.parse(ip)?)
+    }
+    assert p.may_reach(std.sys.IpAddr.parse("1.1.1.1")?)
+    assert p.may_reach(std.sys.IpAddr.parse("2606:4700:4700::1111")?)
+}
+
+fn torrent(private: bool) -> metainfo.Torrent fails { metainfo.Refused } {
+    metainfo.parse(std.bytes.of_str("d13:announce-listll24:https://Good.example/KEY22:https://other.example/ee4:infod6:lengthi1e4:name1:a12:piece lengthi16e6:pieces20:aaaaaaaaaaaaaaaaaaaa7:privatei${if private { "1" } else { "0" }}eee"))?
+}
+
+test "a private torrent uses only trackers allowed by name" {
+    assert (try Policy {}.trackers(torrent(true)?)) is .Err(_)
+    assert Policy {}.trackers(torrent(false)?)?.len() == 2
+    let p = Policy { private_trackers: ["good.example"] }
+    assert p.trackers(torrent(true)?)? == ["https://Good.example/KEY"]
+}

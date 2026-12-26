@@ -2,7 +2,7 @@
 
 A BitTorrent daemon with a web UI, written in [Blood](https://github.com/anomalyco/blood). It runs in the background on macOS.
 
-> Early work: it can't download anything yet. See [Phases](#phases).
+> Early work: it downloads single torrents from the command line, but doesn't seed yet. See [Phases](#phases).
 
 ## Design
 
@@ -15,7 +15,9 @@ One process, three kinds of thread, joined by bounded channels:
 Choices worth knowing:
 
 - HTTP trackers go through `/usr/bin/curl`, because Blood's TLS is 1.3 only and unaudited, and many trackers only speak 1.2. The URL is passed over stdin, so passkeys never show in the process list.
-- Private torrents will be refused unless their tracker is allowed by name. torrentd never pretends to be another client.
+- Private torrents are refused unless their tracker is allowed by name, and then only allowed trackers are used. torrentd never pretends to be another client.
+- Trackers and peers on private networks are refused, so a torrent file can't make torrentd call services on your network. Each tracker name is resolved once, checked, and connected to at that exact address.
+- When a piece fails its check, the bad copy is kept until a good one arrives. Comparing them shows which peer sent bad blocks, so honest peers are never banned with it.
 - A plain struct shared between threads must not be marked `linear`: that stops it being `Shareable`. Its linear fields already make it impossible to drop.
 
 ## Phases
@@ -24,7 +26,7 @@ Choices worth knowing:
 |---|---|---|
 | 0 | Spike: engine loop, workers, HTTP server, HTTPS tracker request | Done |
 | 1 | Torrent files, magnets, storage, piece checking | Done |
-| 2 | Downloading, private torrent rules, no tracker requests to local addresses | |
+| 2 | Downloading, private torrent rules, no tracker requests to local addresses | Done |
 | 3 | Seeding, limits, crash recovery | |
 | 4 | Daemon, JSON API, CLI, launchd | |
 | 5 | Web UI | |
@@ -40,6 +42,7 @@ blood check
 blood lint
 blood test
 mkdir -p build && blood build torrentd.main -o build/torrentd
+build/torrentd download FILE.torrent FOLDER
 build/torrentd info FILE.torrent
 build/torrentd verify FILE.torrent FOLDER
 ```
@@ -49,4 +52,7 @@ build/torrentd verify FILE.torrent FOLDER
 | `pkg/bencode` | Bencode parser and writers |
 | `pkg/metainfo` | Torrent files and magnet links |
 | `pkg/storage` | Pieces mapped to files, safe paths, piece checking |
+| `pkg/wire` | Peer protocol messages |
+| `pkg/tracker` | HTTP and UDP tracker messages |
+| `pkg/swarm` | Which blocks to ask which peer for |
 | `app` | The daemon and command line |

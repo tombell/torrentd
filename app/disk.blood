@@ -1,0 +1,43 @@
+/// Workers for the disk: finding what's already there, and checking and storing finished pieces.
+namespace torrentd
+
+priv fn scan(id: u64, c: Content) -> Done needs { std.sys.Fs, std.tasks.Tasks } {
+    try {
+        std.sys.Fs.make_dir_all(c.root)?
+        storage.create_empty_files(c.root, c.torrent)?
+        .Scanned { id, held: storage.check(c.root, c.torrent)? }
+    } catch {
+        std.sys.IoError { path, kind } => .DiskFailed { id, why: "$kind $path" },
+        storage.Unsafe { path } => .DiskFailed { id, why: "not a plain file or folder: $path" },
+    }
+}
+
+/// Stores a piece, or answers `None` when it doesn't match its hash. Nothing unchecked is written.
+priv fn store(id: u64, c: Content, piece: u64, data: [u8]) -> Option<Done> needs { std.sys.Fs } {
+    let hash = std.crypto.sha1(data)
+    if hash[0..20] != c.torrent.piece_hash(piece) { return .None }
+    .Some(try {
+        storage.write(c.root, c.torrent, piece, 0, data)?
+        .Stored { id, piece }
+    } catch {
+        std.sys.IoError { path, kind } => .DiskFailed { id, why: "$kind $path" },
+        storage.Unsafe { path } => .DiskFailed { id, why: "not a plain file or folder: $path" },
+    })
+}
+
+/// Runs disk jobs until their channel closes.
+pub fn work_disk(hub: Hub) needs { std.sys.Fs, std.tasks.Tasks } {
+    while (try hub.disk.recv()) is .Ok(job) {
+        let done = match move job {
+            .Scan { id, content } => {
+                defer Shared.release(move content)
+                content.with { c => scan(id, c) }
+            },
+            .Store { id, content, piece, data } => {
+                defer Shared.release(move content)
+                content.with { c => store(id, c, piece, data) } ?? Done.Rejected { id, piece, data: move data }
+            },
+        }
+        hub.report(move done)
+    }
+}

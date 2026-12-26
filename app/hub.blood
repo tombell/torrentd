@@ -1,57 +1,74 @@
-/// The state the engine, workers and HTTP thread share: bounded channels in, one snapshot out.
+/// What the engine, workers and HTTP thread share: channels in, one snapshot out.
 namespace torrentd
 
-/// The most hashing one command may ask for, in MiB.
-pub const MAX_HASH_MIB: u64 = 1024
-
-/// What the HTTP thread asks of the engine.
-@derive(Copy)
-pub enum Command {
-    Hash { mib: u64 }
+/// A torrent and the folder it's saved in, shared with the workers.
+pub struct Content {
+    pub root: str
+    pub torrent: metainfo.Torrent
 }
 
-/// Slow work the engine hands to a worker.
-pub enum Job {
-    Hash { mib: u64 }
-    Announce { url: str }
+/// Slow disk work. The engine never has more than a torrent's unfinished-piece limit queued.
+pub enum DiskJob {
+    /// Finds what's already on disk.
+    Scan { id: u64, content: Shared<Content> }
+    /// Checks a finished piece and stores it if it's good.
+    Store { id: u64, content: Shared<Content>, piece: u64, data: std.bytes.Bytes }
 }
+
+pub struct TrackerJob { pub id: u64, pub url: str, pub ask: tracker.Announce }
 
 /// What a worker reports back.
 pub enum Done {
-    Hashed { hex: str, ms: u64 }
-    Announced { result: str, ms: u64 }
+    Scanned { id: u64, held: storage.Bitfield }
+    Stored { id: u64, piece: u64 }
+    /// The piece didn't match its hash. The data comes back to find out who spoiled it.
+    Rejected { id: u64, piece: u64, data: std.bytes.Bytes }
+    DiskFailed { id: u64, why: str }
+    Announced { id: u64, reply: Result<tracker.Reply, str> }
+}
+
+@derive(std.Eq, std.Json, std.Show)
+pub struct TorrentView {
+    pub name: str
+    pub hash: str
+    /// `checking`, `downloading`, `done` or `failed`.
+    pub state: str
+    pub error: str
+    pub total: u64
+    pub left: u64
+    pub down_rate: u64
+    pub peers: u64
+    pub known_peers: u64
+    pub tracker: str
 }
 
 /// The engine's published state. Only the engine writes it.
 @derive(std.Eq, std.Json, std.Show)
 pub struct Snapshot {
-    pub peer_port: u64 = 0
-    pub peers: u64 = 0
-    pub echoed_bytes: u64 = 0
-    pub hashes: u64 = 0
-    pub last_hash: str = ""
-    pub last_hash_ms: u64 = 0
-    pub tracker: str = "not asked"
-    pub tracker_ms: u64 = 0
+    pub torrents: Vec<TorrentView> = []
     /// The longest the engine spent on one turn, outside `Poll.wait`.
     pub max_turn_us: u64 = 0
 }
 
 pub struct Hub {
+    pub policy: Policy
     pub stop: Atomic<bool>
-    pub commands: std.sync.Channel<Command>
-    pub jobs: std.sync.Channel<Job>
+    pub adds: std.sync.Channel<Content>
+    pub disk: std.sync.Channel<DiskJob>
+    pub trackers: std.sync.Channel<TrackerJob>
     pub done: std.sync.Channel<Done>
     pub snapshot: Mutex<Snapshot>
     pub waker: Mutex<Option<std.sys.Waker>>
 }
 
-pub fn Hub.new(cap: u64) -> Hub {
+pub fn Hub.new(move policy: Policy) -> Hub {
     Hub {
+        policy
         stop: Atomic.new(false)
-        commands: std.sync.Channel.new(cap)
-        jobs: std.sync.Channel.new(cap)
-        done: std.sync.Channel.new(cap)
+        adds: std.sync.Channel.new(64)
+        disk: std.sync.Channel.unbounded()
+        trackers: std.sync.Channel.unbounded()
+        done: std.sync.Channel.unbounded()
         snapshot: Mutex.new(Snapshot {})
         waker: Mutex.new(.None)
     }
@@ -83,30 +100,51 @@ pub fn Hub.wake(h: Hub) {
     }
 }
 
-/// Queues `cmd` for the engine, or answers `false` when it is too busy to take it.
-pub fn Hub.submit(h: Hub, move cmd: Command) -> bool {
-    let sent = h.commands.try_send(move cmd) is .Ok(_)
-    if sent { h.wake() }
-    sent
+/// Queues a disk job, unless the workers have already stopped.
+pub fn Hub.queue_disk(h: Hub, move job: DiskJob) {
+    match h.disk.try_send(move job) {
+        .Ok(_) => {},
+        .Err(.Full { item }) => DiskJob.release(move item),
+        .Err(.Closed { item }) => DiskJob.release(move item),
+    }
+}
+
+/// Hands a worker's result to the engine.
+pub fn Hub.report(h: Hub, move done: Done) {
+    let _ = h.done.send(move done)
+    h.wake()
 }
 
 pub fn Hub.read(h: Hub) -> Snapshot {
     h.snapshot.with { mut s => s.clone() }
 }
 
-/// Asks the engine and workers to finish.
-pub fn Hub.shutdown(h: Hub) {
+/// Asks the engine to say goodbye to its trackers and finish. Workers outlive it, to carry that.
+pub fn Hub.stop_engine(h: Hub) {
     h.stop.store(true, std.sync.Ordering.Release)
-    h.jobs.close()
-    h.done.close()
     h.wake()
 }
 
+pub fn Hub.stop_workers(h: Hub) {
+    h.disk.close()
+    h.trackers.close()
+    h.done.close()
+}
+
+pub fn DiskJob.release(move j: DiskJob) {
+    match move j {
+        .Scan { content, .. } => Shared.release(move content),
+        .Store { content, .. } => Shared.release(move content),
+    }
+}
+
 pub fn Hub.release(move h: Hub) {
-    let Hub { stop, commands, jobs, done, snapshot, waker } = move h
+    let Hub { policy, stop, adds, disk, trackers, done, snapshot, waker } = move h
+    let _ = move policy
     let _ = Atomic.into_inner(move stop)
-    std.sync.Channel.release(move commands)
-    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move adds)
+    std.sync.Channel.close_drain(move disk) { move j => DiskJob.release(move j) }
+    std.sync.Channel.release(move trackers)
     std.sync.Channel.release(move done)
     let _ = Mutex.into_inner(move snapshot)
     if Mutex.into_inner(move waker) is .Some(w) { std.sys.Waker.release(move w) }

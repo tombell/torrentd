@@ -4,7 +4,8 @@
 /// `TORRENTD_WEB_PORT` (9191) and `TORRENTD_PEER_PORT` (51500) choose the ports, both on loopback.
 namespace torrentd
 
-const WORKERS: u64 = 2
+const DISK_WORKERS: u64 = 2
+const TRACKER_WORKERS: u64 = 4
 
 /// The web server ended with an error.
 pub struct WebFailed { detail: str }
@@ -15,31 +16,45 @@ fn port_from(name: str, fallback: u16) -> u16 needs { std.sys.Env } {
     if n > 65535 { fallback } else { n.to_u16() }
 }
 
-pub fn run(tracker: Option<str>, web_port: u16, peer_port: u16) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, WebFailed } {
+/// Prints progress once a second while a `download` runs.
+priv layer Progress(hub: view Hub): http.Ticker needs { std.sys.Stdio } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        for t in hub.read().torrents {
+            let done = (t.total - t.left) * 100 / t.total
+            std.sys.Stdio.eprintln("${t.name}: ${t.state} $done% ${t.down_rate / 1024} KiB/s, ${t.peers} peers (${t.tracker})")
+        }
+        .Continue
+    }
+}
+
+/// Runs the daemon until a signal. Given a torrent, downloads it and stops when it's whole.
+pub fn run(only: Option<Content>, move policy: Policy, web_port: u16, peer_port: u16) -> Snapshot needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, WebFailed } {
     // Opened before any thread starts, so every thread inherits the signal mask on Linux.
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals) ?? ()
-    let hub = Hub.new(64)
+    let hub = Hub.new(move policy)
     defer Hub.release(move hub)
-    if tracker is .Some(url) { let _ = hub.jobs.try_send(.Announce(url.clone())) }
+    let until_done = only is .Some(_)
+    if only is .Some(c) { let _ = hub.adds.try_send(c.clone()) }
 
     provide { http.SseHub.Memory(http.SseHubConfig {}) } {
         scope {
-            let (server, web) = http.BoundServer.bind(http.ServerConfig { port: web_port, drain_ms: 1000 })?
+            let (server, web) = http.BoundServer.bind(http.ServerConfig { port: web_port, drain_ms: 1000, tick_ms: if until_done { .Some(1000) } else { .None } })?
             defer http.ServerHandle.release(move web)
-
             let engine_web = web.share()
             defer http.ServerHandle.release(move engine_web)
             std.sys.Stdio.eprintln("torrentd: web http://127.0.0.1:${web.port()}")
+
             let engine = fork {
                 // A dead engine must take the web server down with it.
                 defer engine_web.shutdown()
-                run_engine(peer_port, hub, engine_web)?
+                run_engine(peer_port, until_done, hub, engine_web)?
             }
             let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-            for _ in 0..WORKERS { workers.push_linear(fork { work(hub) }) }
+            for _ in 0..DISK_WORKERS { workers.push_linear(fork { work_disk(hub) }) }
+            for _ in 0..TRACKER_WORKERS { workers.push_linear(fork { work_trackers(hub) }) }
 
-            let failed: Option<str> = provide { Web(hub), http.WorkerLane.None, http.PipeLane.None, http.Ticker.None } {
+            let failed: Option<str> = provide { Web(hub), http.WorkerLane.None, http.PipeLane.None, Progress(hub) } {
                 try {
                     http.BoundServer.run_on_signals(move server, signals)?
                     .None
@@ -48,30 +63,77 @@ pub fn run(tracker: Option<str>, web_port: u16, peer_port: u16) needs { std.sys.
                     e => .Some("routes: $e"),
                 }
             }
-            hub.shutdown()
+            hub.stop_engine()
+            let ended = std.tasks.Task.join(move engine)
+            hub.stop_workers()
             // Cancelled, so a slow tracker can't hold up the exit.
             workers.drain_with { move t => std.tasks.Task.cancel(move t) }
-            std.tasks.Task.join(move engine)?
+            if ended is .Err(e) { fail e }
             if failed is .Some(detail) { fail WebFailed { detail: detail.clone() } }
         }
     }
+    hub.read()
 }
 
 const USAGE: str = """
-    usage: torrentd serve [TRACKER_URL]          run the daemon
-           torrentd info FILE.torrent|MAGNET     describe a torrent
-           torrentd verify FILE.torrent FOLDER   check downloaded data against a torrent
+    usage: torrentd serve                                       run the daemon
+           torrentd download [OPTION...] FILE.torrent FOLDER    download one torrent, then stop
+           torrentd info FILE.torrent|MAGNET                    describe a torrent
+           torrentd verify FILE.torrent FOLDER                  check downloaded data
+
+    options:
+      --private-tracker HOST   allow private torrents from a tracker that accepts torrentd
+      --allow-local            allow trackers and peers on private networks, for testing
     """
+
+/// Takes the options out of `args`, or answers `None` for one that doesn't exist.
+priv fn take_options(mut args: Vec<str>) -> Option<Policy> {
+    let p = Policy {}
+    let rest: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--allow-local" {
+            p.allow_local = true
+        } else if args[i] == "--private-tracker" && i + 1 < args.len() {
+            i += 1
+            p.private_trackers.push(std.text.lower(args[i]))
+        } else if args[i].starts_with("--") {
+            return .None
+        } else {
+            rest.push(args[i].clone())
+        }
+        i += 1
+    }
+    args = move rest
+    .Some(p)
+}
+
+priv fn download(file: str, folder: str, move policy: Policy) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, WebFailed, metainfo.Refused } {
+    let torrent = load(file)?
+    let _ = policy.trackers(torrent)?
+    let end = run(.Some(Content { root: folder.clone(), torrent }), move policy, port_from("TORRENTD_WEB_PORT", 9191), port_from("TORRENTD_PEER_PORT", 51500))?
+    for t in end.torrents {
+        std.sys.Stdio.eprintln("${t.name}: ${t.state}${if t.error.is_empty() { "" } else { ": ${t.error}" }}")
+        if t.state != "done" { return 1 }
+    }
+    0
+}
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
+        let .Some(policy) = take_options(mut args) else {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
         let verb = args.get_cloned(0) ?? ""
         try {
-            if verb == "serve" && args.len() <= 2 {
-                run(args.get_cloned(1), port_from("TORRENTD_WEB_PORT", 9191), port_from("TORRENTD_PEER_PORT", 51500))?
+            if verb == "serve" && args.len() == 1 {
+                let _ = run(.None, move policy, port_from("TORRENTD_WEB_PORT", 9191), port_from("TORRENTD_PEER_PORT", 51500))?
                 std.sys.Stdio.eprintln("torrentd: stopped cleanly")
                 0
+            } else if verb == "download" && args.len() == 3 {
+                download(args[1], args[2], move policy)?
             } else if verb == "info" && args.len() == 2 {
                 std.sys.Stdio.write_out(std.bytes.of_str(describe(args[1])?))?
                 0

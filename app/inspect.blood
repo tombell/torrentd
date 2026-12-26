@@ -10,7 +10,7 @@ pub fn printable(s: str) -> str {
     out
 }
 
-priv fn load(path: str) -> metainfo.Torrent needs { std.sys.Fs } fails { std.sys.IoError, metainfo.Refused } {
+pub fn load(path: str) -> metainfo.Torrent needs { std.sys.Fs } fails { std.sys.IoError, metainfo.Refused } {
     let bytes = std.sys.Fs.read_regular_bounded(path, metainfo.MAX_TORRENT_LEN)?
     metainfo.parse(std.bytes.Bytes.into_vec(move bytes))?
 }
