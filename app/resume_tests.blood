@@ -1,0 +1,51 @@
+namespace torrentd
+
+priv fn sample(root: str) -> Content fails { metainfo.Refused } {
+    let data: Vec<u8> = Vec.filled(50000, 7)
+    let hashes = std.bytes.Bytes.new()
+    for i in 0..4 {
+        let h = std.crypto.sha1(data.view_of()[i * 16384..std.num.min(50000, (i + 1) * 16384)])
+        hashes.push_bytes(h[0..20])
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(std.bytes.of_str("d4:infod6:lengthi50000e4:name1:a12:piece lengthi16384e6:pieces80:"))
+    b.push_bytes(hashes)
+    b.push_bytes(std.bytes.of_str("ee"))
+    Content { root: root.clone(), torrent: metainfo.parse(std.bytes.Bytes.into_vec(move b))? }
+}
+
+priv fn put(c: Content, piece: u64) needs { std.sys.Fs } fails { std.sys.IoError, storage.Unsafe } {
+    let data: Vec<u8> = Vec.filled(c.torrent.piece_size(piece), 7)
+    storage.write(c.root, c.torrent, piece, 0, data)?
+}
+
+test "pieces stored after the last save are still found, and totals come back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("torrentd")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let c = sample(dir.path())?
+        put(c, 0)?
+        save_resume(dir.path(), c, find_held(dir.path(), c)?.held, 11, 22)?
+        put(c, 2)?
+        let found = find_held(dir.path(), c)?
+        assert [i for i in 0..4 if found.held.get(i)] == [0, 2]
+        assert found.uploaded == 11 && found.downloaded == 22
+    }
+}
+
+test "a file changed since the save is checked again" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("torrentd")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let c = sample(dir.path())?
+        for i in 0..4 { put(c, i)? }
+        save_resume(dir.path(), c, find_held(dir.path(), c)?.held, 0, 0)?
+        assert find_held(dir.path(), c)?.held.is_full()
+        let bad: Vec<u8> = [9]
+        storage.write(c.root, c.torrent, 1, 5, bad)?
+        assert find_held(dir.path(), c)?.held.count() == 3
+        // Damaged state costs a check, nothing else.
+        std.sys.Fs.write_atomic(resume_path(dir.path(), c), std.bytes.of_str("{\"held\":"))?
+        assert find_held(dir.path(), c)?.held.count() == 3
+    }
+}

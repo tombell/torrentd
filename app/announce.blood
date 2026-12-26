@@ -131,6 +131,6 @@ pub fn work_trackers(hub: Hub) needs { std.sys.Process, std.sys.Net, std.sys.Pol
             tracker.Failed { why } => .Err(why),
             std.sys.IoError { kind, .. } => .Err("$kind"),
         }
-        hub.report(.Announced { id: job.id, reply })
+        hub.report(.Announced { id: job.id, event: job.ask.event, reply })
     }
 }

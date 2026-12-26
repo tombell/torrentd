@@ -4,6 +4,7 @@ Package {
     entry: "torrentd.main"
     deps: [
         Dep { name: "metainfo" }
+        Dep { name: "peername", allow_ffi: true }
         Dep { name: "storage" }
         Dep { name: "swarm" }
         Dep { name: "tracker" }

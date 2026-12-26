@@ -1,0 +1,57 @@
+/// What a restart needs to pick a torrent up without checking all of it again.
+namespace torrentd
+
+@derive(std.Json)
+priv struct Resume {
+    /// The pieces held, in hex.
+    held: str
+    uploaded: u64
+    downloaded: u64
+    folder: str
+    /// How the files looked when `held` was true of them.
+    stamps: Vec<storage.Stamp>
+}
+
+/// What's held, and the totals from earlier runs.
+pub struct Resumed {
+    pub held: storage.Bitfield
+    pub uploaded: u64 = 0
+    pub downloaded: u64 = 0
+}
+
+const MAX_RESUME: u64 = 67_108_864
+
+priv fn resume_path(home: str, c: Content) -> str {
+    std.path.join(std.path.join(home, "resume"), "${std.enc.hex_str(c.torrent.info_hash)}.json")
+}
+
+/// Saves `held` and the totals. The files are flushed and looked at first, so a crash at any point
+/// leaves either the old state or this one, and neither claims a piece the disk doesn't have.
+pub fn save_resume(home: str, c: Content, held: storage.Bitfield, uploaded: u64, downloaded: u64) needs { std.sys.Fs } fails { std.sys.IoError, storage.Unsafe } {
+    let r = Resume {
+        held: std.enc.hex_str(held.as_bytes()), uploaded, downloaded,
+        folder: c.root.clone(), stamps: storage.stamps(c.root, c.torrent, true)?,
+    }
+    std.sys.Fs.make_dir_all(std.path.join(home, "resume"))?
+    std.sys.Fs.write_atomic(resume_path(home, c), std.bytes.of_str(std.json.encode(r)))?
+}
+
+priv fn load_resume(home: str, c: Content) -> Option<Resume> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(resume_path(home, c), MAX_RESUME) ?? { return .None }
+    let text = bytes.to_str() ?? { return .None }
+    (try std.json.decode<Resume>(text)).ok()
+}
+
+/// Finds what's held. Saved pieces are trusted only while every file looks as it did when they were
+/// saved. All others are read and checked: some may have been stored after the last save.
+pub fn find_held(home: str, c: Content) -> Resumed needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, storage.Unsafe } {
+    let known = storage.Bitfield.new(c.torrent.pieces())
+    let .Some(r) = load_resume(home, c) else {
+        return Resumed { held: storage.check(c.root, c.torrent, known)? }
+    }
+    if r.folder == c.root && r.stamps == storage.stamps(c.root, c.torrent, false)? {
+        let bits = std.enc.hex_decode_vec(r.held) ?? []
+        if storage.Bitfield.from_bytes(bits, c.torrent.pieces()) is .Some(b) { known = b.clone() }
+    }
+    Resumed { held: storage.check(c.root, c.torrent, known)?, uploaded: r.uploaded, downloaded: r.downloaded }
+}

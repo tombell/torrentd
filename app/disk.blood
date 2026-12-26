@@ -1,14 +1,21 @@
-/// Workers for the disk: finding what's already there, and checking and storing finished pieces.
+/// Workers for the disk: finding what's already there, storing checked pieces, reading blocks for
+/// peers, and saving what a restart needs.
 namespace torrentd
 
-priv fn scan(id: u64, c: Content) -> Done needs { std.sys.Fs, std.tasks.Tasks } {
+/// Reports `work`'s outcome, or why the disk refused it.
+priv fn failed(id: u64, e: std.sys.IoError) -> Done { .DiskFailed { id, why: "${e.kind} ${e.path}" } }
+
+priv fn unsafe_file(id: u64, path: str) -> Done { .DiskFailed { id, why: "not a plain file or folder: $path" } }
+
+priv fn scan(hub: Hub, id: u64, c: Content) -> Done needs { std.sys.Fs, std.tasks.Tasks } {
     try {
         std.sys.Fs.make_dir_all(c.root)?
         storage.create_empty_files(c.root, c.torrent)?
-        .Scanned { id, held: storage.check(c.root, c.torrent)? }
+        let found = find_held(hub.home, c)?
+        .Scanned { id, held: found.held, uploaded: found.uploaded, downloaded: found.downloaded }
     } catch {
-        std.sys.IoError { path, kind } => .DiskFailed { id, why: "$kind $path" },
-        storage.Unsafe { path } => .DiskFailed { id, why: "not a plain file or folder: $path" },
+        std.sys.IoError { path, kind } => failed(id, std.sys.IoError { path, kind }),
+        storage.Unsafe { path } => unsafe_file(id, path),
     }
 }
 
@@ -20,22 +27,50 @@ priv fn store(id: u64, c: Content, piece: u64, data: [u8]) -> Option<Done> needs
         storage.write(c.root, c.torrent, piece, 0, data)?
         .Stored { id, piece }
     } catch {
-        std.sys.IoError { path, kind } => .DiskFailed { id, why: "$kind $path" },
-        storage.Unsafe { path } => .DiskFailed { id, why: "not a plain file or folder: $path" },
+        std.sys.IoError { path, kind } => failed(id, std.sys.IoError { path, kind }),
+        storage.Unsafe { path } => unsafe_file(id, path),
     })
 }
 
+priv fn read_block(id: u64, c: Content, slot: u64, gen: u32, ask: wire.Request) -> Done needs { std.sys.Fs } {
+    let data = std.bytes.Bytes.with_capacity(ask.len)
+    try {
+        let whole = storage.read(c.root, c.torrent, ask.piece, ask.begin, ask.len, mut data)?
+        .Read { id, slot, gen, ask, data: if whole { .Some(move data) } else { .None } }
+    } catch {
+        std.sys.IoError { path, kind } => failed(id, std.sys.IoError { path, kind }),
+        storage.Unsafe { path } => unsafe_file(id, path),
+    }
+}
+
+/// A failed save isn't fatal: it only costs a longer check at the next start.
+priv fn save(hub: Hub, id: u64, c: Content, held: storage.Bitfield, uploaded: u64, downloaded: u64) -> Done needs { std.sys.Fs, std.sys.Stdio } {
+    try { save_resume(hub.home, c, held, uploaded, downloaded)? } catch {
+        std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("torrentd: can't save state: $kind $path"),
+        storage.Unsafe { path } => std.sys.Stdio.eprintln("torrentd: can't save state: not a plain file: $path"),
+    }
+    .Saved { id }
+}
+
 /// Runs disk jobs until their channel closes.
-pub fn work_disk(hub: Hub) needs { std.sys.Fs, std.tasks.Tasks } {
+pub fn work_disk(hub: Hub) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     while (try hub.disk.recv()) is .Ok(job) {
         let done = match move job {
             .Scan { id, content } => {
                 defer Shared.release(move content)
-                content.with { c => scan(id, c) }
+                content.with { c => scan(hub, id, c) }
             },
             .Store { id, content, piece, data } => {
                 defer Shared.release(move content)
                 content.with { c => store(id, c, piece, data) } ?? Done.Rejected { id, piece, data: move data }
+            },
+            .Read { id, content, slot, gen, ask } => {
+                defer Shared.release(move content)
+                content.with { c => read_block(id, c, slot, gen, ask) }
+            },
+            .Save { id, content, held, uploaded, downloaded } => {
+                defer Shared.release(move content)
+                content.with { c => save(hub, id, c, held, uploaded, downloaded) }
             },
         }
         hub.report(move done)
