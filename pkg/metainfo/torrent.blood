@@ -36,7 +36,8 @@ pub struct Torrent {
     pub trackers: Vec<Vec<str>>
     /// The exact `info` value, which peers with only a magnet link ask for.
     pub info: Vec<u8>
-    priv hashes: Vec<u8>
+    /// Where the piece hashes start in `info`.
+    priv hashes_at: u64
 }
 
 /// A torrent file made of an `info` value and trackers.
@@ -59,10 +60,11 @@ pub fn torrent_file(info: [u8], trackers: Vec<str>) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-pub fn Torrent.pieces(t: Torrent) -> u64 { t.hashes.len() / 20 }
+pub fn Torrent.pieces(t: Torrent) -> u64 { (t.total - 1) / t.piece_len + 1 }
 
 pub fn Torrent.piece_hash(t: Torrent, piece: u64) -> [u8] from { t } {
-    t.hashes.view_of()[piece * 20..piece * 20 + 20]
+    let at = t.hashes_at + piece * 20
+    t.info.view_of()[at..at + 20]
 }
 
 /// How many bytes `piece` holds: `piece_len`, or less for the last.
@@ -180,7 +182,7 @@ pub fn parse(move bytes: Vec<u8>) -> Torrent fails { Refused } {
     let .Some(hashes_id) = d.get(info, "pieces") else {
         fail Refused { why: if d.get(info, "meta version") is .Some(_) { "BitTorrent v2 only" } else { "no 'pieces'" } }
     }
-    let hashes = (d.str(hashes_id) ?? []).to_vec()
+    let hashes = d.str(hashes_id) ?? []
 
     let piece_len = size(d, info, "piece length")?
     if piece_len == 0 || piece_len > MAX_PIECE_LEN { fail Refused { why: "bad 'piece length'" } }
@@ -199,6 +201,6 @@ pub fn parse(move bytes: Vec<u8>) -> Torrent fails { Refused } {
         info: d.raw(info).to_vec(),
         name, piece_len, total, files, private,
         trackers: tracker_tiers(d),
-        hashes,
+        hashes_at: d.str_at(hashes_id, info),
     }
 }
