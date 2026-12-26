@@ -1,0 +1,8 @@
+Package {
+    name: "torrentd"
+    version: "0.0.1"
+    entry: "torrentd.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

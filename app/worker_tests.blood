@@ -1,0 +1,8 @@
+namespace torrentd
+
+test "a tracker URL cannot add a line or an option to curl's config" {
+    assert curl_quote("https://t.example/a?b=1") == .Some("\"https://t.example/a?b=1\"")
+    assert curl_quote("https://t/\"\\") == .Some("\"https://t/\\\"\\\\\"")
+    assert curl_quote("https://t/\noutput = \"/tmp/x\"") == .None
+    assert curl_quote("https://t/\r") == .None
+}

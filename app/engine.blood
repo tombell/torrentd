@@ -1,0 +1,152 @@
+/// The engine: one thread, one readiness queue, the only writer of torrent state. In this spike
+/// its peers get their bytes echoed back, standing in for the peer protocol.
+namespace torrentd
+
+const LISTENER: std.sys.Token = std.sys.Token { raw: 9223372036854775808 }
+const WAKE: std.sys.Token = std.sys.Token { raw: 9223372036854775809 }
+const TICK_NS: u64 = 1_000_000_000
+/// The least time between two published states.
+const PUBLISH_NS: u64 = 250_000_000
+const READ_MAX: u64 = 65536
+/// A peer that stops reading is dropped once this much is waiting for it.
+const OUTBOX_MAX: u64 = 1048576
+
+/// The live-updates topic the web UI subscribes to.
+pub const TOPIC: str = "state"
+
+priv struct Peer { outbox: std.bytes.Bytes }
+
+priv struct Engine {
+    poll: std.sys.Poller
+    peers: Map<i32, Peer>
+    state: Snapshot
+    published_at: u64
+}
+
+fn token_of(fd: i32) -> std.sys.Token { std.sys.Token { raw: fd.to_u64() } }
+
+priv fn close_raw(fd: i32) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(std.os.from_raw(fd))
+}
+
+priv fn drop_peer(mut e: Engine, fd: i32) needs { std.sys.Net, std.sys.Poll } {
+    if e.peers.remove(fd) is .None { return }
+    std.sys.Poll.deregister(mut e.poll, fd) ?? ()
+    close_raw(fd)
+}
+
+priv fn accept_all(mut e: Engine, listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll } {
+    while (try std.sys.Net.accept_nonblocking(listener)) is .Ok(client) {
+        let fd = std.os.into_raw(move client)
+        let watched = (try std.sys.Poll.register(mut e.poll, fd, token_of(fd), std.sys.Interest.of(.Readable))) is .Ok(_)
+        if watched {
+            e.peers.insert(fd, Peer { outbox: std.bytes.Bytes.new() })
+        } else {
+            close_raw(fd)
+        }
+    }
+}
+
+/// Reads once and writes what the socket takes. Answers whether the peer stays.
+priv fn echo(mut e: Engine, fd: i32, mut p: Peer, readable: bool) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let sock = std.os.from_raw(fd)
+    defer { let _ = std.os.into_raw(move sock) }
+    try {
+        if readable && p.outbox.len() < OUTBOX_MAX {
+            let n = std.sys.Net.recv_upto(sock, mut p.outbox, READ_MAX)?
+            if n == 0 { return false }
+            e.state.echoed_bytes += n
+        }
+    } catch {
+        err => if !(err.kind is .WouldBlock) { return false },
+    }
+    try {
+        while p.outbox.len() > 0 {
+            let n = std.sys.Net.send_from(sock, p.outbox, 0)?
+            p.outbox.consume(n)
+        }
+    } catch {
+        err => if !(err.kind is .WouldBlock) { return false },
+    }
+    let want = std.sys.Interest.of(.Readable)
+    let next = if p.outbox.len() > 0 { want.with(.Writable) } else { want }
+    (try std.sys.Poll.modify(mut e.poll, fd, token_of(fd), next)) is .Ok(_)
+}
+
+priv fn on_peer(mut e: Engine, fd: i32, readable: bool) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(p) = e.peers.remove(fd) else { return }
+    let stays = echo(mut e, fd, mut p, readable)
+    e.peers.insert(fd, move p)
+    if !stays { drop_peer(mut e, fd) }
+}
+
+/// Moves commands to workers and worker results into the state.
+priv fn on_messages(mut e: Engine, hub: Hub) {
+    while hub.commands.try_recv() is .Ok(cmd) {
+        match cmd {
+            .Hash(mib) => { let _ = hub.jobs.try_send(.Hash(mib)) },
+        }
+    }
+    while hub.done.try_recv() is .Ok(done) {
+        match done {
+            .Hashed { hex, ms } => {
+                e.state.hashes += 1
+                e.state.last_hash = hex.clone()
+                e.state.last_hash_ms = ms
+            },
+            .Announced { result, ms } => {
+                e.state.tracker = result.clone()
+                e.state.tracker_ms = ms
+            },
+        }
+    }
+}
+
+/// Publishes a changed state to readers of the hub and to open live-update streams. Answers how
+/// long the engine may wait before it should ask again.
+priv fn publish(mut e: Engine, hub: Hub, web: http.ServerHandle) -> u64 needs { http.SseHub, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let since = now - e.published_at
+    if since < PUBLISH_NS { return PUBLISH_NS - since }
+    let changed = hub.snapshot.with { mut s =>
+        let differs = s != e.state
+        if differs { s = e.state.clone() }
+        differs
+    }
+    if !changed { return TICK_NS }
+    e.published_at = now
+    http.SseHub.publish(TOPIC, http.SseFrame.data(std.json.encode(e.state)))
+    web.wake()
+    TICK_NS
+}
+
+/// Listens for peers on loopback `port` until the hub stops, then closes every socket.
+pub fn run_engine(port: u16, hub: Hub, web: http.ServerHandle) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.SseHub } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let e = Engine { poll: std.sys.Poll.open()?, peers: Map.new(), state: Snapshot {}, published_at: 0 }
+    defer std.sys.Poll.close(mut e.poll) ?? ()
+    e.state.peer_port = std.sys.Net.local_port(listener)?.to_u64()
+    std.sys.Poll.register_fd(mut e.poll, listener.borrow(), LISTENER, std.sys.Interest.of(.Readable))?
+    hub.install_waker(e.poll.waker(WAKE)?)
+
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let wait_ns: u64 = 0
+    while !hub.stop.load(std.sync.Ordering.Acquire) {
+        std.sys.Poll.wait(mut e.poll, mut events, .Some(wait_ns))?
+        let start = std.sys.Clock.now()
+        for ev in events {
+            if ev.token == LISTENER {
+                accept_all(mut e, listener)
+            } else if ev.token != WAKE {
+                on_peer(mut e, ev.token.raw.to_i32(), ev.readable || ev.hangup)
+            }
+        }
+        on_messages(mut e, hub)
+        e.state.peers = e.peers.len()
+        wait_ns = publish(mut e, hub, web)
+        e.state.max_turn_us = std.num.max(e.state.max_turn_us, (std.sys.Clock.now() - start) / 1000)
+    }
+    for fd in e.peers.keys_view().to_vec() { drop_peer(mut e, fd) }
+}

@@ -1,0 +1,113 @@
+/// The state the engine, workers and HTTP thread share: bounded channels in, one snapshot out.
+namespace torrentd
+
+/// The most hashing one command may ask for, in MiB.
+pub const MAX_HASH_MIB: u64 = 1024
+
+/// What the HTTP thread asks of the engine.
+@derive(Copy)
+pub enum Command {
+    Hash { mib: u64 }
+}
+
+/// Slow work the engine hands to a worker.
+pub enum Job {
+    Hash { mib: u64 }
+    Announce { url: str }
+}
+
+/// What a worker reports back.
+pub enum Done {
+    Hashed { hex: str, ms: u64 }
+    Announced { result: str, ms: u64 }
+}
+
+/// The engine's published state. Only the engine writes it.
+@derive(std.Eq, std.Json, std.Show)
+pub struct Snapshot {
+    pub peer_port: u64 = 0
+    pub peers: u64 = 0
+    pub echoed_bytes: u64 = 0
+    pub hashes: u64 = 0
+    pub last_hash: str = ""
+    pub last_hash_ms: u64 = 0
+    pub tracker: str = "not asked"
+    pub tracker_ms: u64 = 0
+    /// The longest the engine spent on one turn, outside `Poll.wait`.
+    pub max_turn_us: u64 = 0
+}
+
+pub struct Hub {
+    pub stop: Atomic<bool>
+    pub commands: std.sync.Channel<Command>
+    pub jobs: std.sync.Channel<Job>
+    pub done: std.sync.Channel<Done>
+    pub snapshot: Mutex<Snapshot>
+    pub waker: Mutex<Option<std.sys.Waker>>
+}
+
+pub fn Hub.new(cap: u64) -> Hub {
+    Hub {
+        stop: Atomic.new(false)
+        commands: std.sync.Channel.new(cap)
+        jobs: std.sync.Channel.new(cap)
+        done: std.sync.Channel.new(cap)
+        snapshot: Mutex.new(Snapshot {})
+        waker: Mutex.new(.None)
+    }
+}
+
+/// Lets other threads end the engine's wait.
+pub fn Hub.install_waker(h: Hub, move waker: std.sys.Waker) {
+    let next: Option<std.sys.Waker> = .Some(move waker)
+    let old = h.waker.with { mut slot =>
+        let taken: Option<std.sys.Waker> = std.mem.replace(mut next, .None)
+        std.mem.replace(mut slot, move taken)
+    }
+    if move next is .Some(w) { std.sys.Waker.release(move w) }
+    if move old is .Some(w) { std.sys.Waker.release(move w) }
+}
+
+/// Ends the engine's current wait. Does nothing before the engine starts or after it stops.
+pub fn Hub.wake(h: Hub) {
+    // Shared out first: a waker must not ring while a mutex is held.
+    let held: Option<std.sys.Waker> = h.waker.with { mut slot =>
+        match slot {
+            .Some(w) => Option.Some(std.sys.Waker.share(w)),
+            .None => Option.None,
+        }
+    }
+    if move held is .Some(w) {
+        w.wake()
+        std.sys.Waker.release(move w)
+    }
+}
+
+/// Queues `cmd` for the engine, or answers `false` when it is too busy to take it.
+pub fn Hub.submit(h: Hub, move cmd: Command) -> bool {
+    let sent = h.commands.try_send(move cmd) is .Ok(_)
+    if sent { h.wake() }
+    sent
+}
+
+pub fn Hub.read(h: Hub) -> Snapshot {
+    h.snapshot.with { mut s => s.clone() }
+}
+
+/// Asks the engine and workers to finish.
+pub fn Hub.shutdown(h: Hub) {
+    h.stop.store(true, std.sync.Ordering.Release)
+    h.jobs.close()
+    h.done.close()
+    h.wake()
+}
+
+pub fn Hub.release(move h: Hub) {
+    let Hub { stop, commands, jobs, done, snapshot, waker } = move h
+    let _ = Atomic.into_inner(move stop)
+    std.sync.Channel.release(move commands)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move done)
+    let _ = Mutex.into_inner(move snapshot)
+    if Mutex.into_inner(move waker) is .Some(w) { std.sys.Waker.release(move w) }
+}

@@ -1,0 +1,73 @@
+/// Phase 0 spike: the engine loop, workers and HTTP server in one process, stopped by a signal.
+///
+///   torrentd [TRACKER_URL]
+///
+/// `TORRENTD_WEB_PORT` (9191) and `TORRENTD_PEER_PORT` (51500) choose the ports, both on loopback.
+namespace torrentd
+
+const WORKERS: u64 = 2
+
+/// The web server ended with an error.
+pub struct WebFailed { detail: str }
+
+fn port_from(name: str, fallback: u16) -> u16 needs { std.sys.Env } {
+    let .Some(text) = std.sys.Env.var(name) else { return fallback }
+    let n = std.num.parse_u64(text) ?? 65536
+    if n > 65535 { fallback } else { n.to_u16() }
+}
+
+pub fn run(tracker: Option<str>, web_port: u16, peer_port: u16) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, WebFailed } {
+    // Opened before any thread starts, so every thread inherits the signal mask on Linux.
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals) ?? ()
+    let hub = Hub.new(64)
+    defer Hub.release(move hub)
+    if tracker is .Some(url) { let _ = hub.jobs.try_send(.Announce(url.clone())) }
+
+    provide { http.SseHub.Memory(http.SseHubConfig {}) } {
+        scope {
+            let (server, web) = http.BoundServer.bind(http.ServerConfig { port: web_port, drain_ms: 1000 })?
+            defer http.ServerHandle.release(move web)
+
+            let engine_web = web.share()
+            defer http.ServerHandle.release(move engine_web)
+            std.sys.Stdio.eprintln("torrentd: web http://127.0.0.1:${web.port()}")
+            let engine = fork {
+                // A dead engine must take the web server down with it.
+                defer engine_web.shutdown()
+                run_engine(peer_port, hub, engine_web)?
+            }
+            let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..WORKERS { workers.push_linear(fork { work(hub) }) }
+
+            let failed: Option<str> = provide { Web(hub), http.WorkerLane.None, http.PipeLane.None, http.Ticker.None } {
+                try {
+                    http.BoundServer.run_on_signals(move server, signals)?
+                    .None
+                } catch {
+                    std.sys.IoError { path, kind } => .Some("$kind $path"),
+                    e => .Some("routes: $e"),
+                }
+            }
+            hub.shutdown()
+            // Cancelled, so a slow tracker can't hold up the exit.
+            workers.drain_with { move t => std.tasks.Task.cancel(move t) }
+            std.tasks.Task.join(move engine)?
+            if failed is .Some(detail) { fail WebFailed { detail: detail.clone() } }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        try {
+            run(args.get_cloned(0), port_from("TORRENTD_WEB_PORT", 9191), port_from("TORRENTD_PEER_PORT", 51500))?
+            std.sys.Stdio.eprintln("torrentd: stopped cleanly")
+            0
+        } catch {
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("torrentd: $kind $path"); 1 },
+            WebFailed { detail } => { std.sys.Stdio.eprintln("torrentd: web server: $detail"); 1 },
+        }
+    }
+}
