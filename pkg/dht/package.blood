@@ -1,0 +1,4 @@
+Package {
+    name: "dht"
+    deps: [Dep { name: "bencode" }, Dep { name: "extend" }]
+}

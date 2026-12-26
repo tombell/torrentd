@@ -1,0 +1,482 @@
+/// A node of the distributed hash table (BEP 5), where peers find each other without a tracker.
+///
+/// No sockets, clocks or files: the caller hands in packets and the time, and sends what's put in
+/// `out`. IPv4 only. Everything a stranger can make us keep has a limit.
+namespace dht
+
+const SECOND: u64 = 1_000_000_000
+const MINUTE: u64 = 60 * SECOND
+/// Nodes kept per distance, and named in an answer.
+const BUCKET: u64 = 8
+/// Queries a search has under way.
+const ALPHA: u64 = 4
+const MAX_SEARCHES: u64 = 16
+/// Nodes a search keeps in mind.
+const MAX_CANDIDATES: u64 = 64
+const ANSWER_NS: u64 = 3 * SECOND
+/// How long a node is trusted without a word from it.
+const FRESH_NS: u64 = 15 * MINUTE
+const SECRET_NS: u64 = 5 * MINUTE
+/// How long others' announces are kept, and how many.
+const KEEP_NS: u64 = 30 * MINUTE
+const MAX_HASHES: u64 = 2000
+const MAX_STORED: u64 = 100
+/// Peers in one answer, which keeps it in one packet.
+const MAX_VALUES: u64 = 50
+/// Answers to strangers a second, so nobody can use us to flood someone else.
+const MAX_ANSWERS: u64 = 100
+
+pub struct Packet { pub to: std.sys.SocketAddr, pub data: std.bytes.Bytes }
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Found { pub hash: [u8; 20], pub peer: std.sys.SocketAddr }
+
+@derive(Copy)
+priv struct Node { id: [u8; 20], addr: std.sys.SocketAddr, seen_at: u64, fails: u64 = 0 }
+
+@derive(Copy, std.Eq)
+priv enum Why { Ping, Refresh, Search { hash: [u8; 20] } }
+
+@derive(Copy)
+priv struct Pending { tid: u16, to: std.sys.SocketAddr, id: Option<[u8; 20]>, why: Why, at: u64 }
+
+priv struct Candidate {
+    id: [u8; 20]
+    addr: std.sys.SocketAddr
+    asked: bool = false
+    answered: bool = false
+    token: Vec<u8> = []
+}
+
+priv struct Search { hash: [u8; 20], near: Vec<Candidate> = [], announce: Option<u16> }
+
+@derive(Copy)
+priv struct Stored { peer: std.sys.SocketAddr, at: u64 }
+
+priv struct Shelf { hash: [u8; 20], peers: Vec<Stored> }
+
+pub struct Dht {
+    priv id: [u8; 20]
+    /// Nodes by how many leading bits they share with us.
+    priv buckets: Vec<Vec<Node>>
+    priv pending: Vec<Pending> = []
+    priv searches: Vec<Search> = []
+    priv shelves: Vec<Shelf> = []
+    /// Proves that whoever announces got our last answer. Changes every few minutes.
+    priv seed: u64
+    priv secret: u64 = 1
+    priv secret_at: u64
+    priv next_tid: u16 = 1
+    priv answers: u64 = 0
+    priv answers_at: u64
+    priv refresh_at: u64 = 0
+    priv rng: std.rand.Rng
+}
+
+/// A new node. `seed` must be secret and hard to guess.
+pub fn Dht.new(id: [u8; 20], seed: u64, now: u64) -> Dht {
+    // Strangers see what `rng` gives, so it can't start from the seed that guards the tokens.
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(seed)
+    let h = std.crypto.sha256(b)
+    let other: u64 = 0
+    for i in 0..8 { other = (other << 8) | h[i].to_u64() }
+    Dht { id, buckets: Vec.filled(160, []), seed, secret_at: now, answers_at: now, rng: std.rand.seeded(other) }
+}
+
+pub fn Dht.id(d: Dht) -> [u8; 20] { d.id }
+
+pub fn Dht.len(d: Dht) -> u64 {
+    let n: u64 = 0
+    for b in d.buckets { n += b.len() }
+    n
+}
+
+/// Every node that has answered lately, to start from next time.
+pub fn Dht.nodes(d: Dht) -> Vec<std.sys.SocketAddr> {
+    let out: Vec<std.sys.SocketAddr> = []
+    for b in d.buckets { for n in b { if n.fails == 0 { out.push(n.addr) } } }
+    out
+}
+
+/// Whether `a` is nearer to `to` than `b` is.
+fn nearer(a: [u8; 20], b: [u8; 20], to: [u8; 20]) -> bool {
+    for i in 0..20 {
+        let x = a[i] ^ to[i]
+        let y = b[i] ^ to[i]
+        if x != y { return x < y }
+    }
+    false
+}
+
+/// Leading bits that two ids share, up to 159.
+fn shared_bits(a: [u8; 20], b: [u8; 20]) -> u64 {
+    for i in 0..20 {
+        let x = a[i] ^ b[i]
+        if x != 0 {
+            let n: u64 = 0
+            while x & (128u8 >> n.to_u8()) == 0 { n += 1 }
+            return i * 8 + n
+        }
+    }
+    159
+}
+
+priv fn id_of(b: [u8]) -> Option<[u8; 20]> {
+    if b.len() != 20 { return .None }
+    let id: [u8; 20] = [0; 20]
+    for i in 0..20 { id[i] = b[i] }
+    .Some(id)
+}
+
+/// Notes a node that just answered us. A full bucket only takes it in place of one that failed or
+/// went quiet: old nodes tend to stay, and a flood of new ones can't push them out.
+priv fn see(mut d: Dht, id: [u8; 20], addr: std.sys.SocketAddr, now: u64) {
+    if id == d.id { return }
+    let b = shared_bits(id, d.id)
+    for i in 0..d.buckets[b].len() {
+        if d.buckets[b][i].id == id {
+            // The same id from elsewhere is someone else's claim, not a move, while the first is fine.
+            if d.buckets[b][i].addr == addr || d.buckets[b][i].fails > 0 { d.buckets[b][i] = Node { id, addr, seen_at: now } }
+            return
+        }
+        // One id per address, or one machine could fill the table.
+        if d.buckets[b][i].addr.ip() == addr.ip() && d.buckets[b][i].addr.port() == addr.port() { return }
+    }
+    if d.buckets[b].len() < BUCKET {
+        d.buckets[b].push(Node { id, addr, seen_at: now })
+        return
+    }
+    for i in 0..BUCKET {
+        if d.buckets[b][i].fails > 0 || now - d.buckets[b][i].seen_at > FRESH_NS {
+            d.buckets[b][i] = Node { id, addr, seen_at: now }
+            return
+        }
+    }
+}
+
+priv fn failed(mut d: Dht, id: [u8; 20]) {
+    let b = shared_bits(id, d.id)
+    for i in 0..d.buckets[b].len() {
+        if d.buckets[b][i].id == id {
+            d.buckets[b][i].fails += 1
+            if d.buckets[b][i].fails >= 3 { let _ = d.buckets[b].try_remove(i) }
+            return
+        }
+    }
+}
+
+/// The nodes nearest to `to`.
+priv fn nearest(d: Dht, to: [u8; 20], most: u64) -> Vec<Node> {
+    let all: Vec<Node> = []
+    for b in d.buckets { for n in b { if n.fails == 0 { all.push(n) } } }
+    all.sort_by { a, b => if nearer(a.id, b.id, to) { .Less } else if a.id == b.id { .Equal } else { .Greater } }
+    all.truncate(most)
+    all
+}
+
+// Writing messages. Keys are in order, as bencode wants.
+
+priv fn query(mut d: Dht, to: std.sys.SocketAddr, id: Option<[u8; 20]>, why: Why, verb: str, args: [u8], now: u64, mut out: Vec<Packet>) {
+    let tid = d.next_tid
+    d.next_tid = if tid == std.u16.MAX { 1 } else { tid + 1 }
+    d.pending.push(Pending { tid, to, id, why, at: now })
+    let b = std.bytes.Bytes.new()
+    b.push_str("d1:ad2:id20:")
+    b.push_bytes(d.id)
+    b.push_bytes(args)
+    b.push_str("e1:q${verb.len()}:${verb}1:t2:")
+    b.push_byte((tid >> 8).to_u8())
+    b.push_byte((tid & 255).to_u8())
+    b.push_str("1:y1:qe")
+    out.push(Packet { to, data: b })
+}
+
+priv fn target_arg(key: str, id: [u8; 20]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("${key.len()}:${key}20:")
+    b.push_bytes(id)
+    b
+}
+
+priv fn answer(d: Dht, to: std.sys.SocketAddr, tid: [u8], before: [u8], after: [u8], mut out: Vec<Packet>) {
+    let b = std.bytes.Bytes.new()
+    b.push_str("d1:rd2:id20:")
+    b.push_bytes(d.id)
+    b.push_bytes(before)
+    b.push_bytes(after)
+    b.push_str("e1:t")
+    bencode.push_str(mut b, tid)
+    b.push_str("1:y1:re")
+    out.push(Packet { to, data: b })
+}
+
+priv fn refuse(to: std.sys.SocketAddr, tid: [u8], code: u64, why: str, mut out: Vec<Packet>) {
+    let b = std.bytes.Bytes.new()
+    b.push_str("d1:eli${code}e${why.len()}:${why}e1:t")
+    bencode.push_str(mut b, tid)
+    b.push_str("1:y1:ee")
+    out.push(Packet { to, data: b })
+}
+
+priv fn push_compact(mut b: std.bytes.Bytes, a: std.sys.SocketAddr) {
+    if a.ip() is .V4(ip) {
+        b.push_bytes(ip.octets())
+        b.push_byte((a.port() >> 8).to_u8())
+        b.push_byte((a.port() & 255).to_u8())
+    }
+}
+
+/// `nodes` of an answer: the nodes nearest to `to`, 26 bytes each.
+priv fn nodes_field(d: Dht, to: [u8; 20]) -> std.bytes.Bytes {
+    let list = std.bytes.Bytes.new()
+    for n in nearest(d, to, BUCKET) {
+        list.push_bytes(n.id)
+        push_compact(mut list, n.addr)
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("5:nodes")
+    bencode.push_str(mut b, list)
+    b
+}
+
+/// What a node must show to announce, proving that it gets packets at its address.
+priv fn token(seed: u64, secret: u64, from: std.sys.SocketAddr) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(seed)
+    b.push_u64_be(secret)
+    push_compact(mut b, std.sys.SocketAddr.from_ip(from.ip(), 1))
+    std.crypto.sha1(b)[0..8].to_vec()
+}
+
+/// Takes one packet. Answers go in `out`, and peers that a search turned up in `found`.
+pub fn Dht.on_packet(mut d: Dht, from: std.sys.SocketAddr, data: [u8], now: u64, mut out: Vec<Packet>, mut found: Vec<Found>) {
+    if !(from.ip() is .V4(_)) { return }
+    let m = bencode.parse(data.to_vec()) ?? { return }
+    if m.kind(bencode.ROOT) != .Dict { return }
+    let tid = m.str(m.get(bencode.ROOT, "t") ?? { return }) ?? { return }
+    let kind = m.str(m.get(bencode.ROOT, "y") ?? { return }) ?? { return }
+    if kind == std.bytes.of_str("q").view_of() {
+        on_query(mut d, from, m, tid, now, mut out)
+        return
+    }
+    if tid.len() != 2 { return }
+    let n = (tid[0].to_u16() << 8) | tid[1].to_u16()
+    let at = for i in 0..d.pending.len() { if d.pending[i].tid == n && d.pending[i].to == from { break i } } else { return }
+    let p = d.pending[at]
+    let _ = d.pending.try_remove(at)
+    let r = m.get(bencode.ROOT, "r") ?? { return }
+    let .Some(id) = id_of(m.str(m.get(r, "id") ?? { return }) ?? []) else { return }
+    see(mut d, id, from, now)
+    let nodes: Vec<Candidate> = []
+    if m.get(r, "nodes") is .Some(f) {
+        let raw = m.str(f) ?? []
+        for i in 0..std.num.min(raw.len() / 26, 2 * BUCKET) {
+            let .Some(nid) = id_of(raw[i * 26..i * 26 + 20]) else { continue }
+            let addrs: Vec<std.sys.SocketAddr> = []
+            extend.read_addrs(mut addrs, raw[i * 26 + 20..i * 26 + 26], 4, 1)
+            for a in addrs { if nid != d.id { nodes.push(Candidate { id: nid, addr: a }) } }
+        }
+    }
+    match p.why {
+        .Ping => {},
+        // Nodes we're told about must answer for themselves before they get a place.
+        .Refresh => for c in nodes { if knows_room(d, c.id) { query(mut d, c.addr, .Some(c.id), .Ping, "ping", [], now, mut out) } },
+        .Search { hash } => {
+            let s = for i in 0..d.searches.len() { if d.searches[i].hash == hash { break i } } else { return }
+            for i in 0..d.searches[s].near.len() {
+                if d.searches[s].near[i].addr == from {
+                    d.searches[s].near[i].answered = true
+                    d.searches[s].near[i].id = id
+                    if m.get(r, "token") is .Some(f) { d.searches[s].near[i].token = (m.str(f) ?? []).to_vec() }
+                }
+            }
+            for v in m.items(m.get(r, "values") ?? r) ?? [] {
+                let peers: Vec<std.sys.SocketAddr> = []
+                extend.read_addrs(mut peers, m.str(v) ?? [], 4, 1)
+                for peer in peers { found.push(Found { hash, peer }) }
+            }
+            for c in nodes { offer(mut d.searches[s], c) }
+            step(mut d, s, now, mut out)
+        },
+    }
+}
+
+priv fn knows(d: Dht, id: [u8; 20]) -> bool {
+    for n in d.buckets[shared_bits(id, d.id)] { if n.id == id { return true } }
+    false
+}
+
+/// Whether the bucket for `id` has a free place.
+priv fn knows_room(d: Dht, id: [u8; 20]) -> bool { d.pending.len() < 256 && d.buckets[shared_bits(id, d.id)].len() < BUCKET }
+
+/// Adds a node to a search, unless it's there already or further away than all it has room for.
+priv fn offer(mut s: Search, c: Candidate) {
+    for n in s.near { if n.addr == c.addr || n.id == c.id { return } }
+    let at = for i in 0..s.near.len() { if nearer(c.id, s.near[i].id, s.hash) { break i } } else { s.near.len() }
+    if at >= MAX_CANDIDATES { return }
+    s.near.push(c.clone())
+    let i = s.near.len() - 1
+    while i > at {
+        s.near.swap(i, i - 1)
+        i -= 1
+    }
+    s.near.truncate(MAX_CANDIDATES)
+}
+
+priv fn on_query(mut d: Dht, from: std.sys.SocketAddr, m: bencode.Doc, tid: [u8], now: u64, mut out: Vec<Packet>) {
+    if now - d.answers_at >= SECOND {
+        d.answers_at = now
+        d.answers = 0
+    }
+    d.answers += 1
+    if d.answers > MAX_ANSWERS || tid.len() > 16 { return }
+    let a = m.get(bencode.ROOT, "a") ?? { return }
+    let verb = std.text.from_utf8_slice(m.str(m.get(bencode.ROOT, "q") ?? { return }) ?? []) ?? ""
+    let .Some(id) = id_of(m.str(m.get(a, "id") ?? { return }) ?? []) else { return }
+    // Its address may be forged, so it only gets a place once it answers a ping of ours.
+    let quiet = m.get(bencode.ROOT, "ro") is .Some(_)
+    if !quiet && knows_room(d, id) && !knows(d, id) { query(mut d, from, .Some(id), .Ping, "ping", [], now, mut out) }
+    match verb {
+        "ping" => answer(d, from, tid, [], [], mut out),
+        "find_node" => {
+            let .Some(to) = id_of(m.str(m.get(a, "target") ?? a) ?? []) else { return refuse(from, tid, 203, "bad target", mut out) }
+            answer(d, from, tid, nodes_field(d, to), [], mut out)
+        },
+        "get_peers" => {
+            let .Some(hash) = id_of(m.str(m.get(a, "info_hash") ?? a) ?? []) else { return refuse(from, tid, 203, "bad info_hash", mut out) }
+            let rest = std.bytes.Bytes.new()
+            rest.push_str("5:token")
+            bencode.push_str(mut rest, token(d.seed, d.secret, from))
+            let peers: Vec<Stored> = []
+            for s in d.shelves { if s.hash == hash { peers = s.peers.clone() } }
+            if !peers.is_empty() {
+                rest.push_str("6:valuesl")
+                let skip = if peers.len() > MAX_VALUES { d.rng.below(peers.len() - MAX_VALUES + 1) } else { 0 }
+                for i in skip..std.num.min(peers.len(), skip + MAX_VALUES) {
+                    rest.push_str("6:")
+                    push_compact(mut rest, peers[i].peer)
+                }
+                rest.push_str("e")
+            }
+            answer(d, from, tid, nodes_field(d, hash), rest, mut out)
+        },
+        "announce_peer" => {
+            let .Some(hash) = id_of(m.str(m.get(a, "info_hash") ?? a) ?? []) else { return refuse(from, tid, 203, "bad info_hash", mut out) }
+            let shown = m.str(m.get(a, "token") ?? a) ?? []
+            if shown != token(d.seed, d.secret, from).view_of() && shown != token(d.seed, d.secret - 1, from).view_of() { return refuse(from, tid, 203, "bad token", mut out) }
+            let implied = if m.get(a, "implied_port") is .Some(f) { m.int(f) == .Some(1) } else { false }
+            let port = if implied { from.port().to_i64() } else { m.int(m.get(a, "port") ?? a) ?? 0 }
+            if port <= 0 || port > 65535 { return refuse(from, tid, 203, "bad port", mut out) }
+            store(mut d, hash, std.sys.SocketAddr.from_ip(from.ip(), port.to_u16()), now)
+            answer(d, from, tid, [], [], mut out)
+        },
+        _ => refuse(from, tid, 204, "unknown method", mut out),
+    }
+}
+
+priv fn store(mut d: Dht, hash: [u8; 20], peer: std.sys.SocketAddr, now: u64) {
+    let at = for i in 0..d.shelves.len() { if d.shelves[i].hash == hash { break i } } else { d.shelves.len() }
+    if at == d.shelves.len() {
+        if at >= MAX_HASHES { return }
+        d.shelves.push(Shelf { hash, peers: [] })
+    }
+    let peers = [s for s in d.shelves[at].peers if s.peer != peer]
+    if peers.len() >= MAX_STORED { let _ = peers.try_remove(0) }
+    peers.push(Stored { peer, at: now })
+    d.shelves[at].peers = move peers
+}
+
+/// Looks for peers of `hash`. With `announce`, also tells the nearest nodes that we're one, on that
+/// port. Answers `false` when it can't start now.
+pub fn Dht.search(mut d: Dht, hash: [u8; 20], announce: Option<u16>, now: u64, mut out: Vec<Packet>) -> bool {
+    if d.searches.len() >= MAX_SEARCHES || d.len() == 0 { return false }
+    for s in d.searches { if s.hash == hash { return false } }
+    let s = Search { hash, announce }
+    for n in nearest(d, hash, 2 * BUCKET) { s.near.push(Candidate { id: n.id, addr: n.addr }) }
+    d.searches.push(move s)
+    step(mut d, d.searches.len() - 1, now, mut out)
+    true
+}
+
+pub fn Dht.is_searching(d: Dht, hash: [u8; 20]) -> bool {
+    for s in d.searches { if s.hash == hash { return true } }
+    false
+}
+
+/// Stops looking for `hash`, without announcing.
+pub fn Dht.forget(mut d: Dht, hash: [u8; 20]) {
+    d.searches = [s.clone() for s in d.searches if s.hash != hash]
+}
+
+/// Asks the nearest nodes not asked yet. Ends the search when the nearest have all answered.
+priv fn step(mut d: Dht, s: u64, now: u64, mut out: Vec<Packet>) {
+    let hash = d.searches[s].hash
+    let busy: u64 = 0
+    for p in d.pending { if p.why == (Why.Search { hash }) { busy += 1 } }
+    let good: u64 = 0
+    let i: u64 = 0
+    while i < d.searches[s].near.len() && good < BUCKET && busy < ALPHA {
+        if d.searches[s].near[i].answered {
+            good += 1
+        } else if !d.searches[s].near[i].asked {
+            d.searches[s].near[i].asked = true
+            busy += 1
+            let (to, id) = (d.searches[s].near[i].addr, d.searches[s].near[i].id)
+            query(mut d, to, .Some(id), .Search { hash }, "get_peers", target_arg("info_hash", hash), now, mut out)
+        }
+        i += 1
+    }
+    if busy > 0 { return }
+    if d.searches[s].announce is .Some(port) {
+        let told: u64 = 0
+        for c in d.searches[s].near.clone() {
+            if told == BUCKET { break }
+            if !c.answered || c.token.is_empty() || c.token.len() > 64 { continue }
+            told += 1
+            let args = target_arg("info_hash", hash)
+            args.push_str("4:porti${port}e5:token")
+            bencode.push_str(mut args, c.token)
+            query(mut d, c.addr, .Some(c.id), .Ping, "announce_peer", args, now, mut out)
+        }
+    }
+    let _ = d.searches.try_remove(s)
+}
+
+/// Says hello to a node we heard of, such as one that a peer runs.
+pub fn Dht.greet(mut d: Dht, to: std.sys.SocketAddr, now: u64, mut out: Vec<Packet>) {
+    if d.pending.len() < 256 && to.ip() is .V4(_) { query(mut d, to, .None, .Refresh, "find_node", target_arg("target", d.id), now, mut out) }
+}
+
+/// Does what's due: gives up on silent nodes, moves searches along, and keeps the table fresh.
+/// Call it about four times a second.
+pub fn Dht.tick(mut d: Dht, now: u64, mut out: Vec<Packet>) {
+    let late: Vec<Pending> = [p for p in d.pending if now - p.at > ANSWER_NS]
+    if !late.is_empty() {
+        d.pending = [p for p in d.pending if now - p.at <= ANSWER_NS]
+        for p in late { if p.id is .Some(id) { failed(mut d, id) } }
+        // Backwards, as a search that ends leaves the list.
+        for n in 0..d.searches.len() { step(mut d, d.searches.len() - 1 - n, now, mut out) }
+    }
+    if now - d.secret_at >= SECRET_NS {
+        d.secret += 1
+        d.secret_at = now
+        let kept: Vec<Shelf> = []
+        for s in d.shelves {
+            let peers = [p for p in s.peers if now - p.at < KEEP_NS]
+            if !peers.is_empty() { kept.push(Shelf { hash: s.hash, peers }) }
+        }
+        d.shelves = move kept
+    }
+    if now < d.refresh_at || d.len() == 0 { return }
+    d.refresh_at = now + if d.len() < 4 * BUCKET { 15 * SECOND } else { MINUTE }
+    // Quiet nodes are asked whether they're still there, and a random part of the space is explored.
+    for b in d.buckets.clone() {
+        for n in b { if now - n.seen_at > FRESH_NS / 2 { query(mut d, n.addr, .Some(n.id), .Ping, "ping", [], now, mut out) } }
+    }
+    let to = d.id
+    let flip = d.rng.below(24)
+    for i in 0..20 { if i > flip / 8 { to[i] = d.rng.below(256).to_u8() } }
+    to[flip / 8] ^= 128u8 >> (flip % 8).to_u8()
+    for n in nearest(d, to, 2) { query(mut d, n.addr, .Some(n.id), .Refresh, "find_node", target_arg("target", to), now, mut out) }
+}

@@ -1,0 +1,186 @@
+namespace dht
+
+fn addr(i: u64) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.from_ip(.V4(std.sys.Ipv4Addr.from_octets([10, 0, (i / 256).to_u8(), (i % 256).to_u8()])), 7000)
+}
+
+fn id_for(i: u64) -> [u8; 20] {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(i)
+    std.crypto.sha1(b)
+}
+
+struct Mail { from: u64, to: u64, data: std.bytes.Bytes }
+
+/// A whole network in memory. Node `i` is at `addr(i)`, and nodes in `dead` never answer.
+struct Net { nodes: Vec<Dht>, dead: Vec<u64> = [], now: u64 = 1, found: Vec<(u64, Found)> = [], sent: u64 = 0 }
+
+fn post(mut mail: Vec<Mail>, from: u64, out: Vec<Packet>, count: u64) {
+    for p in out { for i in 0..count { if addr(i) == p.to { mail.push(Mail { from, to: i, data: p.data.clone() }) } } }
+}
+
+/// Runs the network for `ticks` quarters of a second, starting with node `first` having sent `out`.
+fn Net.run(mut n: Net, ticks: u64, first: u64, out: Vec<Packet>) {
+    let mail: Vec<Mail> = []
+    post(mut mail, first, out, n.nodes.len())
+    for _ in 0..ticks {
+        n.now += SECOND / 4
+        let i: u64 = 0
+        while i < mail.len() {
+            let (from, to) = (mail[i].from, mail[i].to)
+            let data = mail[i].data.clone()
+            i += 1
+            n.sent += 1
+            if n.dead.contains(to) { continue }
+            let replies: Vec<Packet> = []
+            let found: Vec<Found> = []
+            n.nodes[to].on_packet(addr(from), data, n.now, mut replies, mut found)
+            for f in found { n.found.push((to, f)) }
+            post(mut mail, to, replies, n.nodes.len())
+        }
+        mail = []
+        for j in 0..n.nodes.len() {
+            if n.dead.contains(j) { continue }
+            let due: Vec<Packet> = []
+            n.nodes[j].tick(n.now, mut due)
+            post(mut mail, j, due, n.nodes.len())
+        }
+    }
+}
+
+/// `count` nodes that only knew node 0 at first.
+fn network(count: u64) -> Net {
+    let n = Net { nodes: [Dht.new(id_for(i), i + 1, 1) for i in 0..count] }
+    for i in 1..count {
+        let out: Vec<Packet> = []
+        n.nodes[i].greet(addr(0), n.now, mut out)
+        n.run(1, i, out)
+    }
+    n.run(480, 0, [])
+    n
+}
+
+fn peers_found(n: Net, by: u64, hash: [u8; 20]) -> Vec<std.sys.SocketAddr> {
+    let out: Vec<std.sys.SocketAddr> = []
+    for (who, f) in n.found { if who == by && f.hash == hash && !out.contains(f.peer) { out.push(f.peer) } }
+    out
+}
+
+test "a peer announced on one side of the network is found from the other" {
+    let n = network(60)
+    let hash = id_for(9999)
+    let out: Vec<Packet> = []
+    assert n.nodes[7].search(hash, .Some(5151), n.now, mut out)
+    n.run(40, 7, out)
+    assert !n.nodes[7].is_searching(hash)
+    // A quarter of the nodes vanish, and the search gets through anyway.
+    n.dead = [i for i in 10..25]
+    out = []
+    assert n.nodes[42].search(hash, .None, n.now, mut out)
+    n.run(80, 42, out)
+    assert !n.nodes[42].is_searching(hash)
+    assert peers_found(n, 42, hash) == [std.sys.SocketAddr.from_ip(addr(7).ip(), 5151)]
+    // Looking alone tells nobody that we have it.
+    out = []
+    assert n.nodes[43].search(hash, .None, n.now, mut out)
+    n.run(80, 43, out)
+    assert peers_found(n, 43, hash).len() == 1
+}
+
+fn ask(mut d: Dht, from: std.sys.SocketAddr, body: str, now: u64) -> Vec<Packet> {
+    let out: Vec<Packet> = []
+    let found: Vec<Found> = []
+    d.on_packet(from, std.bytes.of_str(body), now, mut out, mut found)
+    out
+}
+
+fn has(p: Packet, s: str) -> bool { std.text.from_utf8_lossy(p.data).contains(s) }
+
+fn tell(token: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("d1:ad2:id20:abcdefghij01234567899:info_hash20:mnopqrstuvwxyz1234564:porti99e5:token8:")
+    b.push_bytes(token)
+    b.push_str("e1:q13:announce_peer1:t2:ab1:y1:qe")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn last(mut d: Dht, from: std.sys.SocketAddr, b: [u8], now: u64) -> Packet {
+    let out: Vec<Packet> = []
+    let found: Vec<Found> = []
+    d.on_packet(from, b, now, mut out, mut found)
+    out[out.len() - 1].clone()
+}
+
+test "announcing needs a token that was sent to the same address" {
+    let d = Dht.new(id_for(1), 5, 1)
+    let who = "2:id20:abcdefghij0123456789"
+    let hash = "9:info_hash20:mnopqrstuvwxyz123456"
+    let got = ask(mut d, addr(3), "d1:ad${who}${hash}e1:q9:get_peers1:t2:aa1:y1:qe", 1)
+    let reply = bencode.parse(got[got.len() - 1].data.view_of().to_vec())?
+    let r = reply.get(bencode.ROOT, "r") ?? bencode.ROOT
+    let token = (reply.str(reply.get(r, "token") ?? r) ?? []).to_vec()
+    assert token.len() == 8
+    assert has(last(mut d, addr(4), tell(token), 1), "bad token")
+    assert d.shelves.is_empty()
+    assert !has(last(mut d, addr(3), tell(token), 1), "bad token")
+    assert d.shelves[0].peers[0].peer == std.sys.SocketAddr.from_ip(addr(3).ip(), 99)
+    // Tokens run out, and so does what was announced.
+    let out: Vec<Packet> = []
+    d.tick(SECRET_NS + 1, mut out)
+    d.tick(2 * SECRET_NS + 1, mut out)
+    assert has(last(mut d, addr(3), tell(token), 2 * SECRET_NS + 1), "bad token")
+    d.tick(KEEP_NS + SECRET_NS, mut out)
+    assert d.shelves.is_empty()
+}
+
+test "strangers get no place in the table, and a limited number of answers" {
+    let d = Dht.new(id_for(1), 5, 1)
+    let answers: u64 = 0
+    for i in 0..1000 {
+        for p in ask(mut d, addr(i), "d1:ad2:id20:${std.enc.hex_str(id_for(i))[0..20]}e1:q4:ping1:t2:aa1:y1:qe", 1) { if has(p, "1:y1:r") { answers += 1 } }
+    }
+    assert answers == MAX_ANSWERS
+    assert d.len() == 0
+    assert d.pending.len() <= 256
+}
+
+test "an answer nobody asked for is ignored" {
+    let d = Dht.new(id_for(1), 5, 1)
+    let out: Vec<Packet> = []
+    d.greet(addr(2), 1, mut out)
+    let reply = "d1:rd2:id20:abcdefghij0123456789e1:t2:\x00\x011:y1:re"
+    let _ = ask(mut d, addr(3), reply, 1)
+    assert d.len() == 0
+    let _ = ask(mut d, addr(2), reply, 1)
+    assert d.len() == 1
+}
+
+test "any packet is survived" (_seed: u64, mut t: std.Tape) {
+    let d = Dht.new(id_for(1), 5, 1)
+    let out: Vec<Packet> = []
+    let found: Vec<Found> = []
+    d.greet(addr(2), 1, mut out)
+    let verbs = ["ping", "find_node", "get_peers", "announce_peer", "x"]
+    let keys = ["info_hash", "target", "token", "port", "nodes", "values", "id"]
+    for i in 0..t.pick(20) {
+        let b = std.bytes.Bytes.new()
+        let field = if t.pick(2) == 0 { "a" } else { "r" }
+        b.push_str("d1:${field}d2:id")
+        let id_len: u64 = if t.pick(4) == 0 { 3 } else { 20 }
+        let idb: Vec<u8> = [t.pick(256).to_u8() for _ in 0..id_len]
+        bencode.push_str(mut b, idb)
+        let key = keys[t.pick(6)]
+        b.push_str("${key.len()}:${key}")
+        if t.pick(2) == 0 { b.push_str("i${t.pick(99999)}e") } else {
+            let raw: Vec<u8> = [t.pick(256).to_u8() for _ in 0..t.pick(60)]
+            bencode.push_str(mut b, raw)
+        }
+        let verb = verbs[t.pick(5)]
+        b.push_str("e1:q${verb.len()}:${verb}1:t2:\x00\x011:y1:${if field == "a" { "q" } else { "r" }}e")
+        let v = std.bytes.Bytes.into_vec(move b)
+        if t.pick(5) == 0 { v.truncate(t.pick(v.len() + 1)) }
+        d.on_packet(addr(2), v, i * SECOND + 1, mut out, mut found)
+        d.tick(i * SECOND + 1, mut out)
+    }
+    for p in out { assert (try bencode.parse(p.data.view_of().to_vec())) is .Ok(_) }
+}
