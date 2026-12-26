@@ -1,2 +1,4 @@
 build/
 .blood/
+ui/node_modules/
+ui/dist/

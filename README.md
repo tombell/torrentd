@@ -81,11 +81,20 @@ Later: Linux, uTP, port mapping, local discovery, protocol encryption, BitTorren
 blood check
 blood lint
 blood test
-sh scripts/embed.sh                                  # after changing ui/
 mkdir -p build && blood build torrentd.main -o build/torrentd
 build/torrentd download FILE.torrent FOLDER          # or a magnet link: one torrent, without the daemon; --seed keeps uploading
 build/torrentd info FILE.torrent
 build/torrentd verify FILE.torrent FOLDER
+```
+
+The web UI is built into the program through `app/assets.blood`, which is committed, so building torrentd needs only Blood. Changing `ui/` needs Node and pnpm, at the versions in `ui/mise.toml`:
+
+```sh
+cd ui
+pnpm install
+TORRENTD_URL=http://127.0.0.1:9191 pnpm dev          # live reload, against a running daemon
+pnpm run check                                       # format, lint, types and tests
+sh ../scripts/embed.sh                               # builds it into app/assets.blood
 ```
 
 | Package | Holds |
@@ -99,7 +108,7 @@ build/torrentd verify FILE.torrent FOLDER
 | `pkg/extend` | Extension messages: a torrent's details, and peer exchange |
 | `pkg/dht` | A DHT node, without the sockets |
 | `pkg/native` | C calls |
-| `ui` | The web UI, in plain HTML, CSS and JavaScript |
+| `ui` | The web UI, in Preact and TypeScript, built with Vite |
 | `app` | The daemon and command line |
 
 ## License
