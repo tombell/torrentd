@@ -1,0 +1,53 @@
+/// Magnet links (BEP 9): an info hash, and hints for finding the rest.
+namespace metainfo
+
+pub struct Magnet {
+    pub info_hash: [u8; 20]
+    pub name: Option<str>
+    pub trackers: Vec<str>
+}
+
+/// The 20 bytes of a hash written as 40 hex digits or 32 base32 letters.
+priv fn hash_of(text: str) -> [u8; 20] fails { Refused } {
+    let out: [u8; 20] = [0; 20]
+    let n = try {
+        if text.len() == 40 {
+            std.enc.hex_decode(text, mut out)?
+        } else if text.len() == 32 {
+            std.enc.base32_decode_into(std.bytes.of_str(std.text.upper(text)), .StandardNoPad, mut out)?
+        } else {
+            0
+        }
+    } catch { std.Malformed { .. } => 0 }
+    if n != 20 { fail Refused { why: "bad info hash" } }
+    out
+}
+
+pub fn parse_magnet(link: str) -> Magnet fails { Refused } {
+    if !link.starts_with("magnet:?") { fail Refused { why: "not a magnet link" } }
+    let hash: Option<[u8; 20]> = .None
+    let name: Option<str> = .None
+    let trackers: Vec<str> = []
+    let v2 = false
+    let query = link[8..link.len()].clone()
+    for part in query.split("&") {
+        let pair = part.split_once("=") ?? { continue }
+        let value = ""
+        std.enc.push_percent_decode_form(mut value, pair.after) ?? { fail Refused { why: "bad escape in '${pair.before}'" } }
+        // `xt.1`, `tr.2` and so on number repeated fields.
+        let key = (pair.before.split_once(".") ?? std.text.Pair { before: pair.before.clone(), after: "" }).before
+        if key == "xt" && value.starts_with("urn:btih:") {
+            if hash is .None { hash = .Some(hash_of(value[9..value.len()])?) }
+        } else if key == "xt" && value.starts_with("urn:btmh:") {
+            v2 = true
+        } else if key == "dn" {
+            name = .Some(move value)
+        } else if key == "tr" && trackers.len() < MAX_TRACKERS && is_tracker(value) && !trackers.contains(value) {
+            trackers.push(move value)
+        }
+    }
+    let .Some(info_hash) = hash else {
+        fail Refused { why: if v2 { "BitTorrent v2 only" } else { "no info hash" } }
+    }
+    Magnet { info_hash, name, trackers }
+}

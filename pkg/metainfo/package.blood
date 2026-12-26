@@ -1,0 +1,4 @@
+Package {
+    name: "metainfo"
+    deps: [Dep { name: "bencode" }]
+}

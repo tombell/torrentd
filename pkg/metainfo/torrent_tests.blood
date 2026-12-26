@@ -1,0 +1,93 @@
+namespace metainfo
+
+fn info_with(fields: str, pieces: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("d8:announce18:http://t.example/a4:infod$fields")
+    out.push_str("6:pieces${pieces * 20}:")
+    out.resize(out.len() + pieces * 20, 7)
+    out.push_str("ee")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn multi(files: str, pieces: u64) -> Vec<u8> { info_with("5:filesl${files}e4:name3:dir12:piece lengthi16e", pieces) }
+
+fn why(move bytes: Vec<u8>) -> str {
+    try { parse(move bytes)?; "accepted" } catch { Refused { why } => why }
+}
+
+test "a multi-file torrent lays its files end to end" {
+    let t = parse(multi("d6:lengthi10e4:pathl1:a1:beed6:lengthi0e4:pathl1:ceed4:attr1:p6:lengthi6e4:pathl4:.pad1:6eed6:lengthi5e4:pathl1:dee", 2))?
+    assert [f.path.clone() for f in t.files] == ["dir/a/b", "dir/c", "dir/.pad/6", "dir/d"]
+    assert [f.offset for f in t.files] == [0, 10, 10, 16]
+    assert [f.pad for f in t.files] == [false, false, true, false]
+    assert t.total == 21
+    assert t.pieces() == 2
+    assert t.piece_size(0) == 16
+    assert t.piece_size(1) == 5
+    assert t.trackers == [["http://t.example/a"]]
+    assert !t.private
+}
+
+test "paths that leave the folder or share a name are refused" {
+    for part in ["2:..", "1:.", "0:", "3:a/b", "4:/etc", "2:a\0"] {
+        assert why(multi("d6:lengthi5e4:pathl1:a${part}ee", 1)).starts_with("a file name")
+        assert why(info_with("6:lengthi5e4:name${part}12:piece lengthi16e", 1)).starts_with("a file name")
+    }
+    assert why(multi("d6:lengthi1e4:pathl1:aeed6:lengthi1e4:pathl1:Aee", 1)).starts_with("two files share")
+    assert why(multi("d4:attr1:l6:lengthi1e4:pathl1:aee", 1)) == "contains a symbolic link"
+}
+
+test "sizes that don't add up are refused" {
+    assert why(info_with("6:lengthi17e4:name1:a12:piece lengthi16e", 1)) == "piece hashes don't match the size"
+    assert why(info_with("6:lengthi16e4:name1:a12:piece lengthi16e", 2)) == "piece hashes don't match the size"
+    assert why(info_with("6:lengthi-1e4:name1:a12:piece lengthi16e", 1)) == "missing or bad 'length'"
+    assert why(info_with("6:lengthi1e4:name1:a12:piece lengthi0e", 1)) == "bad 'piece length'"
+    assert why(info_with("6:lengthi0e4:name1:a12:piece lengthi16e", 0)) == "holds no data"
+    let huge = "d6:lengthi900000000000000000e4:pathl2:"
+    let files = ""
+    for i in 10..40 { files.push("${huge}${i}ee") }
+    assert why(multi(files, 1)) == "too large"
+}
+
+test "private is read from inside the info dictionary" {
+    assert parse(info_with("6:lengthi1e4:name1:a12:piece lengthi16e7:privatei1e", 1))?.private
+    assert !parse(info_with("6:lengthi1e4:name1:a12:piece lengthi16e7:privatei0e", 1))?.private
+}
+
+test "a damaged torrent never traps" (_seed: u64, mut t: std.Tape) {
+    let bytes = multi("d6:lengthi10e4:pathl1:a1:beed4:attr1:p6:lengthi6e4:pathl4:.pad1:6eed6:lengthi5e4:pathl1:dee", 2)
+    assert parse(bytes.clone())?.files.len() == 3
+    for _ in 0..t.uint_span(1, 4) {
+        let at = t.pick(bytes.len())
+        bytes[at] = if t.bool() { '0' + t.pick(10).to_u8() } else { t.pick(256).to_u8() }
+    }
+    try {
+        let got = parse(move bytes)?
+        for p in 0..got.pieces() { assert got.piece_size(p) > 0 && got.piece_size(p) <= got.piece_len }
+    } catch { Refused { why } => assert !why.is_empty() }
+}
+
+const HEX: str = "0123456789abcdef0123456789ABCDEF01234567"
+
+fn magnet_why(link: str) -> str {
+    try { parse_magnet(link)?; "accepted" } catch { Refused { why } => why }
+}
+
+test "a magnet link gives its hash, name and usable trackers" {
+    let m = parse_magnet("magnet:?xt=urn:btih:$HEX&dn=A+b%20c&tr=udp%3A%2F%2Ft%3A1&tr.2=https%3A%2F%2Fu%2Fa&tr=file%3A%2F%2F%2Fetc&tr=udp%3A%2F%2Ft%3A1")?
+    assert std.enc.hex_str(m.info_hash) == std.text.lower(HEX)
+    assert m.name == .Some("A b c")
+    assert m.trackers == ["udp://t:1", "https://u/a"]
+    // The same hash in base32.
+    let b32 = std.enc.base32_str(m.info_hash, .StandardNoPad)
+    assert parse_magnet("magnet:?xt=urn:btih:$b32")?.info_hash == m.info_hash
+}
+
+test "a magnet link without a usable hash is refused" {
+    assert magnet_why("http://x") == "not a magnet link"
+    assert magnet_why("magnet:?dn=x") == "no info hash"
+    assert magnet_why("magnet:?xt=urn:btih:abc") == "bad info hash"
+    assert magnet_why("magnet:?xt=urn:btih:${std.text.repeat("z", 40)}") == "bad info hash"
+    assert magnet_why("magnet:?xt=urn:btmh:1220aa") == "BitTorrent v2 only"
+    assert magnet_why("magnet:?xt=urn:btih:$HEX&dn=%zz") == "bad escape in 'dn'"
+}

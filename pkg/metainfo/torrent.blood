@@ -1,0 +1,181 @@
+/// Torrent files (BEP 3, with BEP 12 trackers, BEP 27 private torrents and BEP 47 padding).
+///
+/// Every field comes from a stranger, so what [[parse]] answers is safe to use as it stands: sizes
+/// add up, piece hashes match them, and no path can leave the download folder.
+namespace metainfo
+
+/// The largest torrent file worth reading.
+pub const MAX_TORRENT_LEN: u64 = 33_554_432
+/// Trackers kept from one torrent or link; the rest are ignored.
+pub const MAX_TRACKERS: u64 = 256
+pub const MAX_PIECE_LEN: u64 = 134_217_728
+
+/// A torrent file or magnet link that can't be used, and why.
+@derive(std.Eq, std.Show)
+pub struct Refused { pub why: str }
+
+@derive(std.Eq, std.Show)
+pub struct File {
+    /// Relative to the download folder, starting with the torrent's name.
+    pub path: str
+    pub len: u64
+    /// Where the file starts in the torrent's bytes.
+    pub offset: u64
+    /// Filler that is all zeros and never stored.
+    pub pad: bool = false
+}
+
+pub struct Torrent {
+    pub info_hash: [u8; 20]
+    pub name: str
+    pub piece_len: u64
+    pub total: u64
+    pub files: Vec<File>
+    pub private: bool
+    /// Tracker URLs by tier, most preferred first.
+    pub trackers: Vec<Vec<str>>
+    priv hashes: Vec<u8>
+}
+
+pub fn Torrent.pieces(t: Torrent) -> u64 { t.hashes.len() / 20 }
+
+pub fn Torrent.piece_hash(t: Torrent, piece: u64) -> [u8] from { t } {
+    t.hashes.view_of()[piece * 20..piece * 20 + 20]
+}
+
+/// How many bytes `piece` holds: `piece_len`, or less for the last.
+pub fn Torrent.piece_size(t: Torrent, piece: u64) -> u64 {
+    std.num.min(t.piece_len, t.total - piece * t.piece_len)
+}
+
+/// One path component from a torrent, checked so that it names an entry in its own folder.
+priv fn component(raw: [u8]) -> str fails { Refused } {
+    let s = std.text.from_utf8_slice(raw) ?? ""
+    if s.is_empty() { fail Refused { why: "a file name is empty or not UTF-8" } }
+    if s == "." || s == ".." || s.contains("/") || s.contains("\0") {
+        fail Refused { why: "a file name would leave the download folder" }
+    }
+    if s.len() > 255 { fail Refused { why: "a file name is too long" } }
+    s
+}
+
+/// `dict[key]` as a size, refusing negative and missing ones.
+priv fn size(d: bencode.Doc, dict: u64, key: str) -> u64 fails { Refused } {
+    if d.get(dict, key) is .Some(id) {
+        if d.int(id) is .Some(n) && n >= 0 { return n.to_u64() }
+    }
+    fail Refused { why: "missing or bad '$key'" }
+}
+
+/// `dict[key.utf-8]` where an old client wrote one, else `dict[key]`.
+priv fn utf8_field(d: bencode.Doc, dict: u64, key: str) -> Option<u64> {
+    let modern = d.get(dict, "$key.utf-8")
+    if modern is .Some(_) { modern } else { d.get(dict, key) }
+}
+
+priv fn file_list(d: bencode.Doc, info: u64, name: str) -> Vec<File> fails { Refused } {
+    let .Some(list) = d.get(info, "files") else {
+        return [File { path: name.clone(), len: size(d, info, "length")?, offset: 0 }]
+    }
+    let .Some(entries) = d.items(list) else { fail Refused { why: "'files' is not a list" } }
+    if entries.is_empty() { fail Refused { why: "no files" } }
+    let files: Vec<File> = Vec.with_capacity(entries.len())
+    let offset: u64 = 0
+    for entry in entries {
+        let len = size(d, entry, "length")?
+        let .Some(path_id) = utf8_field(d, entry, "path") else { fail Refused { why: "a file has no path" } }
+        let parts = d.items(path_id) ?? []
+        if parts.is_empty() { fail Refused { why: "a file has no path" } }
+        let path = name.clone()
+        for part in parts {
+            path.push("/")
+            path.push(component(d.str(part) ?? [])?)
+        }
+        let pad = false
+        if d.get(entry, "attr") is .Some(id) {
+            for c in d.str(id) ?? [] {
+                if c == 'l' { fail Refused { why: "contains a symbolic link" } }
+                pad = pad || c == 'p'
+            }
+        }
+        files.push(File { path: move path, len, offset, pad })
+        offset = std.u64.checked_add(offset, len) ?? { fail Refused { why: "too large" } }
+    }
+    refuse_repeats(files)?
+    files
+}
+
+/// Refuses two files at one path. Case is ignored, because the default macOS filesystem ignores it
+/// and would write both into one file.
+priv fn refuse_repeats(files: Vec<File>) fails { Refused } {
+    let seen: Vec<str> = [std.text.lower(f.path) for f in files if !f.pad]
+    seen.sort()
+    for i in 1..seen.len() {
+        if seen[i - 1] == seen[i] { fail Refused { why: "two files share the path '${seen[i]}'" } }
+    }
+}
+
+/// Whether torrentd can talk to the tracker at `url`.
+pub fn is_tracker(url: str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://") || url.starts_with("udp://")
+}
+
+/// The usable, distinct URLs among `ids`, at most `room` of them.
+priv fn tier(d: bencode.Doc, ids: Vec<u64>, room: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in ids {
+        if out.len() == room { break }
+        let url = std.text.from_utf8_slice(d.str(id) ?? []) ?? ""
+        if is_tracker(url) && !out.contains(url) { out.push(move url) }
+    }
+    out
+}
+
+/// `announce-list` where it names a usable tracker, else `announce`.
+priv fn tracker_tiers(d: bencode.Doc) -> Vec<Vec<str>> {
+    let tiers: Vec<Vec<str>> = []
+    if d.get(bencode.ROOT, "announce-list") is .Some(list) {
+        let room = MAX_TRACKERS
+        for ids in d.items(list) ?? [] {
+            let urls = tier(d, d.items(ids) ?? [], room)
+            room -= urls.len()
+            if !urls.is_empty() { tiers.push(move urls) }
+        }
+    }
+    if tiers.is_empty() && d.get(bencode.ROOT, "announce") is .Some(id) {
+        let urls = tier(d, [id], 1)
+        if !urls.is_empty() { tiers.push(move urls) }
+    }
+    tiers
+}
+
+/// Reads a torrent file's bytes.
+pub fn parse(move bytes: Vec<u8>) -> Torrent fails { Refused } {
+    let d = try { bencode.parse(move bytes)? } catch {
+        bencode.Bad { at, why } => fail Refused { why: "not a torrent file: $why at byte $at" },
+    }
+    let .Some(info) = d.get(bencode.ROOT, "info") else { fail Refused { why: "no 'info'" } }
+    let .Some(hashes_id) = d.get(info, "pieces") else {
+        fail Refused { why: if d.get(info, "meta version") is .Some(_) { "BitTorrent v2 only" } else { "no 'pieces'" } }
+    }
+    let hashes = (d.str(hashes_id) ?? []).to_vec()
+
+    let piece_len = size(d, info, "piece length")?
+    if piece_len == 0 || piece_len > MAX_PIECE_LEN { fail Refused { why: "bad 'piece length'" } }
+    let name = component(d.str(utf8_field(d, info, "name") ?? info) ?? [])?
+    let files = file_list(d, info, name)?
+    let last = files[files.len() - 1]
+    let total = last.offset + last.len
+    if total == 0 { fail Refused { why: "holds no data" } }
+    let pieces = (total - 1) / piece_len + 1
+    if hashes.len() % 20 != 0 || hashes.len() / 20 != pieces {
+        fail Refused { why: "piece hashes don't match the size" }
+    }
+    let private = if d.get(info, "private") is .Some(id) { d.int(id) == .Some(1) } else { false }
+    Torrent {
+        info_hash: std.crypto.sha1(d.raw(info)),
+        name, piece_len, total, files, private,
+        trackers: tracker_tiers(d),
+        hashes,
+    }
+}
