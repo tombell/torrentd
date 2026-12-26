@@ -56,9 +56,9 @@ pub enum DiskJob {
 pub enum Command {
     /// `urls` are the trackers it may use. `known` is for one that an earlier run had: if its folder
     /// is missing, its drive may just not be connected yet.
-    Add { content: Content, urls: Vec<str>, paused: bool, known: bool }
+    Add { content: Content, urls: Vec<str>, paused: bool, added: u64, known: bool }
     /// Finds the torrent that a magnet link names, then downloads it.
-    Fetch { wanted: Wanted, paused: bool }
+    Fetch { wanted: Wanted, paused: bool, added: u64 }
     /// Starts a paused torrent, and tries a failed one again.
     Start { hash: [u8; 20] }
     Pause { hash: [u8; 20] }
@@ -141,7 +141,18 @@ pub struct Detail {
     /// How much is held of each equal share of the pieces, in percent.
     pub map: Vec<u8> = []
     pub private: bool = false
+    /// The hosts of its trackers, which of them is in use, and the seconds until it's asked again.
     pub trackers: Vec<str> = []
+    pub tracker: u64 = 0
+    pub ask_in: u64 = 0
+    /// Whether its peers may come from the DHT.
+    pub dht: bool = false
+    /// A link to share it by, or nothing for a private torrent.
+    pub magnet: str = ""
+    /// Bytes a second from and to peers, oldest first, one reading each `speed_ms`.
+    pub speed_ms: u64 = 0
+    pub down_speeds: Vec<u64> = []
+    pub up_speeds: Vec<u64> = []
     pub files: Vec<FileView> = []
     pub peers: Vec<PeerView> = []
 }
@@ -163,6 +174,8 @@ pub struct TorrentView {
     pub peers: u64
     pub known_peers: u64
     pub tracker: str
+    /// When it was added, in seconds since 1970, or 0 when that isn't known.
+    pub added: u64
 }
 
 /// The engine's published state. Only the engine writes it.

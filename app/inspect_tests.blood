@@ -9,3 +9,12 @@ test "a tracker is shown without its passkey" {
 test "names can't send escape sequences to the terminal" {
     assert printable("a\u{1b}[2Jé\n") == "a?[2Jé?"
 }
+
+test "a link to share leads back to the torrent, without personal keys" {
+    let hash: [u8; 20] = [0xab; 20]
+    let urls: Vec<str> = ["udp://t.example:1337/announce", "http://p.example/announce?passkey=SECRET", "http://me:SECRET@q.example/a"]
+    let link = magnet_link(hash, "a&b=c é.iso", urls)
+    assert !link.contains("SECRET")
+    let m = metainfo.parse_magnet(link)?
+    assert m.info_hash == hash && m.name == .Some("a&b=c é.iso") && m.trackers == ["udp://t.example:1337/announce"]
+}

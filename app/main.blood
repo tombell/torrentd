@@ -63,8 +63,8 @@ pub fn run(home: str, job: Job, allow_local: bool) -> Snapshot needs { std.sys.H
     defer Front.release(move front)
     match job {
         .Serve => load_torrents(hub, policy)?,
-        .Only { content, .. } => hub.command(.Add { content: content.clone(), urls: policy.trackers(content.torrent) ?? [], paused: false, known: false }),
-        .Fetch { wanted, .. } => hub.command(.Fetch { wanted: wanted.clone(), paused: false }),
+        .Only { content, .. } => hub.command(.Add { content: content.clone(), urls: policy.trackers(content.torrent) ?? [], paused: false, added: 0, known: false }),
+        .Fetch { wanted, .. } => hub.command(.Fetch { wanted: wanted.clone(), paused: false, added: 0 }),
     }
 
     provide { http.SseHub.Memory(http.SseHubConfig {}) } {

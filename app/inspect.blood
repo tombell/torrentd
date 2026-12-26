@@ -23,6 +23,26 @@ pub fn tracker_host(url: str) -> str {
     printable(parts[parts.len() - 1])
 }
 
+/// `s` with everything but letters, digits and `-._~` escaped, for a URL.
+priv fn escaped(s: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(s) {
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~' {
+            std.text.push_char(mut out, std.text.Char(b.to_u32()))
+        } else {
+            out.push("%${std.enc.hex_str([b])}")
+        }
+    }
+    out
+}
+
+/// A link to share a public torrent by. A tracker whose URL may hold a personal key is left out.
+pub fn magnet_link(hash: [u8; 20], name: str, urls: Vec<str>) -> str {
+    let out = "magnet:?xt=urn:btih:${std.enc.hex_str(hash)}&dn=${escaped(name)}"
+    for u in urls { if !has_key(u) && !u.contains("@") { out.push("&tr=${escaped(u)}") } }
+    out
+}
+
 pub fn describe(source: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, metainfo.Refused } {
     let out = ""
     if source.starts_with("magnet:") {

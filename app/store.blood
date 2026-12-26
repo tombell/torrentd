@@ -6,6 +6,8 @@ namespace torrentd
 pub struct Choice {
     pub folder: str
     pub paused: bool = false
+    /// When it was added, in seconds since 1970, or 0 for one stored before this was kept.
+    pub added: u64 = 0
 }
 
 priv fn stored_path(home: str, hash: str, suffix: str) -> str { std.path.join(std.path.join(home, "torrents"), "$hash.$suffix") }
@@ -61,13 +63,13 @@ pub fn load_torrents(hub: Hub, policy: Policy) needs { std.sys.Fs, std.sys.Stdio
             let magnet = stored_path(hub.home, hash, "magnet")
             if !std.sys.Fs.exists(stored_path(hub.home, hash, "torrent"))? && std.sys.Fs.exists(magnet)? {
                 let m = metainfo.parse_magnet(std.sys.Fs.read_regular_bounded(magnet, MAX_SETTINGS)?.to_str() ?? "")?
-                hub.command(.Fetch { wanted: want(policy, m, choice.folder, true)?, paused: choice.paused })
+                hub.command(.Fetch { wanted: want(policy, m, choice.folder, true)?, paused: choice.paused, added: choice.added })
                 continue
             }
             let torrent = load(stored_path(hub.home, hash, "torrent"))?
             // A tracker may have been disallowed since. The engine then shows the torrent as refused.
             let urls = policy.trackers(torrent) ?? []
-            hub.command(.Add { content: Content { root: choice.folder.clone(), torrent }, urls, paused: choice.paused, known: true })
+            hub.command(.Add { content: Content { root: choice.folder.clone(), torrent }, urls, paused: choice.paused, added: choice.added, known: true })
         } catch {
             std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("torrentd: skipped $hash: $kind"),
             metainfo.Refused { why } => std.sys.Stdio.eprintln("torrentd: skipped $hash: $why"),

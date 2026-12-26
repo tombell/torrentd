@@ -61,6 +61,9 @@ const EAGER_SEARCH_NS: u64 = 20 * SECOND
 const MAX_DATAGRAMS: u64 = 200
 /// How soon a torrent that the disk failed is tried again, twice as long each time.
 const RETRY_NS: u64 = 30 * SECOND
+/// How often speeds are kept for the graph, and how many: ten minutes of them.
+const SPEED_NS: u64 = 5 * SECOND
+const MAX_SPEEDS: u64 = 120
 const SAVE_NODES_NS: u64 = 600 * SECOND
 const SAVE_NS: u64 = 60 * SECOND
 /// Cells in the picture of a torrent's pieces.
@@ -177,6 +180,7 @@ priv struct Torrent {
     total: u64
     state: State = .Checking
     paused: bool = false
+    added: u64
     /// Disk jobs under way.
     busy: u64 = 0
     /// Set while being removed: whether to delete the files, and whether a worker is on it.
@@ -202,6 +206,11 @@ priv struct Torrent {
     rate: u64 = 0
     recent_up: u64 = 0
     up_rate: u64 = 0
+    /// Bytes since the last reading kept for the graph, and those readings, oldest first.
+    passed: u64 = 0
+    passed_up: u64 = 0
+    speeds: Vec<u32> = []
+    up_speeds: Vec<u32> = []
     lucky: Option<u64> = .None
     /// Whether there's something new to save, and saves under way.
     unsaved: bool = false
@@ -248,6 +257,8 @@ priv struct Engine {
     published_at: u64 = 0
     ticked_at: u64 = 0
     rated_at: u64 = 0
+    /// When speeds were last kept for the graph.
+    kept_at: u64 = 0
     max_turn_us: u64 = 0
 }
 
@@ -710,6 +721,7 @@ priv fn on_message(mut e: Engine, hub: Hub, slot: u64, msg: wire.Message, b: [u8
             if !(got is .Ignored) {
                 e.torrents[t].downloaded += to - from
                 e.torrents[t].recent += to - from
+                e.torrents[t].passed += to - from
                 e.conns[slot].gave += to - from
                 e.conns[slot].received += to - from
             }
@@ -852,16 +864,16 @@ priv fn find_torrent(e: Engine, hash: [u8; 20]) -> Option<u64> {
     .None
 }
 
-priv fn add_torrent(mut e: Engine, hub: Hub, move c: Content, move urls: Vec<str>, paused: bool, known: bool) {
+priv fn add_torrent(mut e: Engine, hub: Hub, move c: Content, move urls: Vec<str>, paused: bool, added: u64, known: bool) {
     if find_torrent(e, c.torrent.info_hash) is .Some(_) { return }
     // Whoever sent it checked the policy; this makes sure no private torrent gets by without that.
-    e.torrents.push_linear(blank(c.torrent.info_hash, "", paused))
+    e.torrents.push_linear(blank(c.torrent.info_hash, "", paused, added))
     set_content(mut e, hub, e.torrents.len() - 1, move c, move urls, !known)
 }
 
 /// A torrent of which only the hash is known.
-priv fn blank(info_hash: [u8; 20], name: str, paused: bool) -> Torrent {
-    Torrent { name: name.clone(), info_hash, pieces: 0, piece_len: 1, total: 0, swarm: swarm.Swarm.new(1, 0, storage.Bitfield.new(0), 0), paused, urls: [], open: false, content: .None }
+priv fn blank(info_hash: [u8; 20], name: str, paused: bool, added: u64) -> Torrent {
+    Torrent { name: name.clone(), info_hash, pieces: 0, piece_len: 1, total: 0, swarm: swarm.Swarm.new(1, 0, storage.Bitfield.new(0), 0), paused, added, urls: [], open: false, content: .None }
 }
 
 /// Gives torrent `t` its content, and has the disk look for what's there already.
@@ -889,9 +901,9 @@ priv fn set_content(mut e: Engine, hub: Hub, t: u64, move c: Content, move urls:
     }
 }
 
-priv fn add_magnet(mut e: Engine, move w: Wanted, paused: bool) {
+priv fn add_magnet(mut e: Engine, move w: Wanted, paused: bool, added: u64) {
     if find_torrent(e, w.hash) is .Some(_) { return }
-    let t = blank(w.hash, w.name, paused)
+    let t = blank(w.hash, w.name, paused, added)
     t.state = .Fetching
     // It may well be private when it names a tracker of ours, so only that one gets to know.
     t.open = w.allowed.is_empty()
@@ -923,8 +935,8 @@ priv fn scan_now(mut e: Engine, hub: Hub, t: u64, fresh: bool, make: bool) {
 /// Does what the web server asks.
 priv fn on_command(mut e: Engine, hub: Hub, move c: Command, now: u64) needs { std.sys.Net, std.sys.Poll } {
     match move c {
-        .Add { content, urls, paused, known } => add_torrent(mut e, hub, move content, move urls, paused, known),
-        .Fetch { wanted, paused } => add_magnet(mut e, move wanted, paused),
+        .Add { content, urls, paused, added, known } => add_torrent(mut e, hub, move content, move urls, paused, added, known),
+        .Fetch { wanted, paused, added } => add_magnet(mut e, move wanted, paused, added),
         .Start { hash } => {
             if find_torrent(e, hash) is .Some(t) {
                 e.torrents[t].paused = false
@@ -964,11 +976,11 @@ priv fn on_command(mut e: Engine, hub: Hub, move c: Command, now: u64) needs { s
             e.up.rate = limits.up
             e.max_conns = limits.peers
         },
-        .Describe { hash, ask } => { let _ = hub.answers.send(describe_torrent(e, hash, ask)) },
+        .Describe { hash, ask } => { let _ = hub.answers.send(describe_torrent(e, hash, ask, now)) },
     }
 }
 
-priv fn describe_torrent(e: Engine, hash: [u8; 20], ask: u64) -> Detail {
+priv fn describe_torrent(e: Engine, hash: [u8; 20], ask: u64, now: u64) -> Detail {
     let .Some(t) = find_torrent(e, hash) else { return Detail { ask } }
     let held = e.torrents[t].swarm.held()
     let folder = if e.torrents[t].wanted is .Some(w) { w.folder.clone() } else { "" }
@@ -995,6 +1007,13 @@ priv fn describe_torrent(e: Engine, hash: [u8; 20], ask: u64) -> Detail {
     out.held = held.count()
     out.map = piece_map(held)
     out.trackers = [tracker_host(u) for u in e.torrents[t].urls]
+    out.tracker = e.torrents[t].url
+    out.ask_in = if e.torrents[t].ask_at > now { (e.torrents[t].ask_at - now) / SECOND } else { 0 }
+    out.dht = e.dht_on && e.torrents[t].open
+    if !out.private { out.magnet = magnet_link(hash, e.torrents[t].name, e.torrents[t].urls) }
+    out.speed_ms = SPEED_NS / 1_000_000
+    out.down_speeds = [n.to_u64() for n in e.torrents[t].speeds]
+    out.up_speeds = [n.to_u64() for n in e.torrents[t].up_speeds]
     for c in e.conns {
         if c.phase != .Open || c.torrent != t { continue }
         let address = if c.ip is .Some(ip) { ip.text() } else if c.known is .Some(k) { e.torrents[t].known[k].addr.ip().text() } else { "" }
@@ -1105,6 +1124,7 @@ priv fn on_read(mut e: Engine, hub: Hub, t: u64, slot: u64, ask: wire.Request, m
         e.conns[slot].took += ask.len
         e.torrents[t].uploaded += ask.len
         e.torrents[t].recent_up += ask.len
+        e.torrents[t].passed_up += ask.len
         e.torrents[t].unsaved = true
     }
     feed_peer(mut e, hub, slot)
@@ -1337,6 +1357,16 @@ priv fn on_tick(mut e: Engine, hub: Hub, now: u64) needs { std.sys.Net, std.sys.
         fetch_info(mut e, t, now)
     }
     dial_more(mut e, now)
+    if now - e.kept_at >= SPEED_NS {
+        let ms = (now - e.kept_at) / 1_000_000
+        for t in mut e.torrents {
+            keep_speed(mut t.speeds, t.passed * 1000 / ms)
+            keep_speed(mut t.up_speeds, t.passed_up * 1000 / ms)
+            t.passed = 0
+            t.passed_up = 0
+        }
+        e.kept_at = now
+    }
     let span = now - e.rated_at
     if span >= 2 * SECOND {
         for t in mut e.torrents {
@@ -1347,6 +1377,11 @@ priv fn on_tick(mut e: Engine, hub: Hub, now: u64) needs { std.sys.Net, std.sys.
         }
         e.rated_at = now
     }
+}
+
+priv fn keep_speed(mut speeds: Vec<u32>, bytes: u64) {
+    if speeds.len() == MAX_SPEEDS { let _ = speeds.try_remove(0) }
+    speeds.push(std.num.min(bytes, std.u32.MAX.to_u64()).to_u32())
 }
 
 priv fn view_of(e: Engine) -> Snapshot {
@@ -1370,6 +1405,7 @@ priv fn view_of(e: Engine) -> Snapshot {
             peers,
             known_peers: tor.known.len(),
             tracker: if tor.urls.is_empty() { "none" } else { tor.tracker.clone() },
+            added: tor.added,
         })
     }
     Snapshot { torrents: out, dht_nodes: if e.dht_on { e.node.len() } else { 0 }, max_turn_us: e.max_turn_us }

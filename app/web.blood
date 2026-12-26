@@ -119,6 +119,7 @@ priv fn on_add(f: Front, hub: Hub, req: http.Request) -> http.Response needs { s
         return refuse(400, "The folder must be under the download folder.")
     }
     let paused = query_value(req, "paused") == "1"
+    let added = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
     try {
         let link = std.text.from_utf8_slice(req.body_bytes()[0..std.num.min(req.body_bytes().len(), MAX_LINK + 1)]) ?? ""
         if link.starts_with("magnet:") {
@@ -126,18 +127,18 @@ priv fn on_add(f: Front, hub: Hub, req: http.Request) -> http.Response needs { s
             let wanted = want(policy, metainfo.parse_magnet(link.trim())?, folder, true)?
             let hash = std.enc.hex_str(wanted.hash)
             if already(hub, hash) is .Some(no) { return no.clone() }
-            save_magnet(hub.home, hash, link.trim(), Choice { folder, paused })?
+            save_magnet(hub.home, hash, link.trim(), Choice { folder, paused, added })?
             let name = wanted.name.clone()
-            hub.command(.Fetch { wanted, paused })
+            hub.command(.Fetch { wanted, paused, added })
             return http.Response.json(201, Added { hash, name })
         }
         let torrent = metainfo.parse(req.body_bytes().to_vec())?
         let urls = policy.trackers(torrent)?
         let hash = std.enc.hex_str(torrent.info_hash)
         if already(hub, hash) is .Some(no) { return no.clone() }
-        save_torrent(hub.home, hash, req.body_bytes(), Choice { folder: folder.clone(), paused })?
+        save_torrent(hub.home, hash, req.body_bytes(), Choice { folder: folder.clone(), paused, added })?
         let name = printable(torrent.name)
-        hub.command(.Add { content: Content { root: folder, torrent }, urls, paused, known: false })
+        hub.command(.Add { content: Content { root: folder, torrent }, urls, paused, added, known: false })
         http.Response.json(201, Added { hash, name })
     } catch {
         metainfo.Refused { why } => refuse(422, "Refused: $why"),
