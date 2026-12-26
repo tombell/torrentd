@@ -28,7 +28,7 @@ test "a password opens the door, wrong ones are counted, and a new one ends old 
 }
 
 test "hosts and cookies are read exactly" {
-    assert bare_host("Brighid.example:9191") == "brighid.example"
+    assert bare_host("Box.example:9191") == "box.example"
     assert bare_host("[::1]:80") == "[::1]"
     assert cookie_value("a=1; torrentd=xy; torrentd2=z", "torrentd") == "xy"
     assert cookie_value("nottorrentd=xy", "torrentd") == ""

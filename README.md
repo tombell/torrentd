@@ -4,6 +4,20 @@ A BitTorrent daemon with a web UI, written in [Blood](https://github.com/anomaly
 
 > Early work: usable, but not yet proven over a long run. See [Phases](#phases).
 
+## Install
+
+Needs macOS and Blood `0.0.22`.
+
+```sh
+mkdir -p build ~/.local/bin
+blood build torrentd.main -o build/torrentd
+cp build/torrentd ~/.local/bin/
+~/.local/bin/torrentd password
+~/.local/bin/torrentd install
+```
+
+To download to an external drive, give `torrentd` Full Disk Access under System Settings › Privacy & Security. macOS may forget that when the program is replaced, unless each build is signed with the same certificate.
+
 ## Use
 
 ```sh
@@ -57,7 +71,7 @@ Choices worth knowing:
 | 4 | Daemon, JSON API, CLI, launchd | Done, except the reboot test |
 | 5 | Web UI | Done |
 | 6 | Magnets, DHT (IPv4), peer exchange | Done |
-| 7 | Hardening: a week with 50 torrents | |
+| 7 | Hardening: a week with 50 torrents | Not finished: the longest run is 35 minutes, at 49 to 72 MB of memory |
 
 Later: Linux, uTP, port mapping, local discovery, protocol encryption, BitTorrent v2.
 
@@ -87,3 +101,7 @@ build/torrentd verify FILE.torrent FOLDER
 | `pkg/native` | C calls |
 | `ui` | The web UI, in plain HTML, CSS and JavaScript |
 | `app` | The daemon and command line |
+
+## License
+
+BSD 3-Clause. See [LICENSE](LICENSE).
