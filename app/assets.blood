@@ -1,0 +1,525 @@
+/// Made by scripts/embed.sh from the files in ui/. Change those instead.
+namespace torrentd
+
+pub const INDEX: str = r###"<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#f3f4ee">
+<title>torrentd</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+
+<form id="login" hidden>
+  <h1>torrentd</h1>
+  <input name="username" autocomplete="username" value="torrentd" hidden>
+  <label for="password">Password</label>
+  <input id="password" type="password" autocomplete="current-password" required>
+  <p class="error" id="login-error" role="alert"></p>
+  <button class="main">Sign in</button>
+</form>
+
+<div id="app" hidden>
+  <header>
+    <h1>torrentd</h1>
+    <dl id="rates">
+      <div><dt>Down</dt><dd id="down">0 B/s</dd></div>
+      <div><dt>Up</dt><dd id="up">0 B/s</dd></div>
+    </dl>
+    <nav>
+      <button id="open-settings">Settings</button>
+      <button id="open-add" class="main">Add torrent</button>
+    </nav>
+  </header>
+  <p id="offline" role="status" hidden>Lost the connection to torrentd. Trying again.</p>
+  <main>
+    <section id="list" aria-label="Torrents">
+      <div id="tools">
+        <input id="filter" type="search" placeholder="Filter by name" aria-label="Filter by name">
+        <select id="only" aria-label="Show">
+          <option value="">All</option>
+          <option value="downloading">Downloading</option>
+          <option value="seeding">Seeding</option>
+          <option value="paused">Paused</option>
+          <option value="failed">Failed</option>
+        </select>
+      </div>
+      <ul id="rows"></ul>
+      <p id="empty" hidden></p>
+    </section>
+    <section id="detail" aria-label="Details">
+      <p id="none">Pick a torrent to see its pieces, files and peers.</p>
+      <article id="one" hidden>
+        <button id="back">Back to the list</button>
+        <h2 id="name" tabindex="-1"></h2>
+        <p id="status"></p>
+        <p id="why" class="error" hidden></p>
+        <div id="actions">
+          <button id="toggle">Pause</button>
+          <button id="recheck">Check files</button>
+          <button id="open-remove">Remove</button>
+        </div>
+        <canvas id="map" role="img"></canvas>
+        <p id="legend"></p>
+        <dl id="facts"></dl>
+        <h3>Files</h3>
+        <ul id="files"></ul>
+        <h3>Peers</h3>
+        <ul id="peers"></ul>
+      </article>
+    </section>
+  </main>
+</div>
+
+<dialog id="add" aria-labelledby="add-title">
+  <form method="dialog">
+    <h2 id="add-title">Add torrents</h2>
+    <label class="drop" id="drop"><input id="files-in" type="file" accept=".torrent,application/x-bittorrent" multiple><span id="picked">Choose .torrent files, or drop them anywhere on the page</span></label>
+    <label for="folder">Folder inside <span id="base"></span></label>
+    <input id="folder" placeholder="Leave empty for the folder itself" autocapitalize="off" spellcheck="false">
+    <label class="check"><input id="paused" type="checkbox"> Don't start yet</label>
+    <ul class="error" id="add-error" role="alert"></ul>
+    <footer><button type="button" data-close>Cancel</button><button class="main" id="add-go">Add</button></footer>
+  </form>
+</dialog>
+
+<dialog id="remove" aria-labelledby="remove-title">
+  <form method="dialog">
+    <h2 id="remove-title">Remove this torrent?</h2>
+    <p id="remove-name"></p>
+    <label class="check"><input id="remove-data" type="checkbox"> Delete its downloaded files too</label>
+    <p class="error" id="remove-error" role="alert"></p>
+    <footer><button type="button" data-close>Keep it</button><button class="danger" id="remove-go">Remove</button></footer>
+  </form>
+</dialog>
+
+<dialog id="settings" aria-labelledby="settings-title">
+  <form method="dialog">
+    <h2 id="settings-title">Settings</h2>
+    <label for="max_down">Download limit, KiB/s</label>
+    <input id="max_down" type="number" min="0" max="1000000000" required>
+    <label for="max_up">Upload limit, KiB/s</label>
+    <input id="max_up" type="number" min="0" max="1000000000" required>
+    <p class="hint">0 means no limit.</p>
+    <label for="max_peers">Most connections</label>
+    <input id="max_peers" type="number" min="1" max="2000" required>
+    <label for="private_trackers">Private trackers allowed, one host per line</label>
+    <textarea id="private_trackers" rows="3" autocapitalize="off" spellcheck="false"></textarea>
+    <p class="hint">Only add a tracker that accepts torrentd. Others may ban your account.</p>
+    <p class="hint" id="fixed"></p>
+    <p class="error" id="settings-error" role="alert"></p>
+    <footer><button type="button" id="logout">Sign out</button><span></span><button type="button" data-close>Cancel</button><button class="main" id="settings-go">Save</button></footer>
+  </form>
+</dialog>
+</html>
+"###
+
+pub const STYLE: str = r###"/* A paper ledger: ink on a pale green-grey sheet, ruled lines, and colour only where it means something. */
+:root {
+  color-scheme: light;
+  --sheet: #f3f4ee; --raised: #fcfcf9; --ink: #1c211b; --soft: #5a6257; --rule: #d3d7ca;
+  --down: #1a5fae; --seed: #23714a; --wait: #8a5a00; --bad: #ad2b1f;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font: 16px/1.45 "Avenir Next", "Segoe UI", "Noto Sans", sans-serif;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { height: 100%; }
+body { margin: 0; background: var(--sheet); color: var(--ink); }
+h1, h2, h3, p, dl, dd, ul { margin: 0; padding: 0; }
+ul { list-style: none; }
+h1 { font-size: 1.25rem; font-weight: 700; }
+h2 { font-size: 1.3rem; line-height: 1.25; overflow-wrap: anywhere; }
+h3 { font-size: 1rem; margin: 1.75rem 0 .35rem; }
+button, input, select, textarea { font: inherit; color: inherit; }
+button { border: 1px solid #aeb4a4; background: var(--raised); border-radius: 4px; padding: .45rem .85rem; cursor: pointer; white-space: nowrap; }
+button:hover { border-color: var(--ink); }
+button.main { background: var(--ink); border-color: var(--ink); color: var(--raised); }
+button.danger { background: var(--bad); border-color: var(--bad); color: #fff; }
+button:disabled { opacity: .5; cursor: default; }
+:focus-visible { outline: 3px solid var(--down); outline-offset: 2px; }
+#name:focus { outline: none; }
+input:not([type=checkbox], [type=file]), select, textarea { width: 100%; border: 1px solid #aeb4a4; border-radius: 4px; background: var(--raised); padding: .45rem .6rem; }
+.error { color: var(--bad); }
+.hint { color: var(--soft); font-size: .875rem; }
+
+#login { width: min(21rem, calc(100% - 2rem)); margin: 0 auto; padding-top: 22vh; display: grid; gap: .5rem; }
+#login h1 { font-size: 2rem; margin-bottom: .75rem; }
+#login .error { min-height: 1.45em; }
+
+#app { height: 100%; display: flex; flex-direction: column; }
+header { display: flex; align-items: center; gap: 1.5rem; padding: .7rem 1.25rem; border-bottom: 2px solid var(--ink); }
+#rates { display: flex; gap: 1.5rem; margin-left: auto; }
+#rates div { display: flex; gap: .5rem; align-items: baseline; }
+dt { color: var(--soft); }
+#rates dd { font: .9rem var(--mono); min-width: 9ch; text-align: right; }
+nav { display: flex; gap: .5rem; }
+#offline { background: var(--bad); color: #fff; padding: .4rem 1.25rem; }
+main { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(22rem, 34rem); }
+#list, #detail { min-height: 0; overflow-y: auto; }
+#detail { border-left: 1px solid var(--rule); background: var(--raised); padding: 1.25rem 1.5rem 2.5rem; }
+#none { color: var(--soft); }
+
+#tools { display: flex; gap: .5rem; padding: .75rem 1.25rem; position: sticky; top: 0; background: var(--sheet); z-index: 1; border-bottom: 1px solid var(--rule); }
+#tools select { width: auto; }
+#rows button { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .15rem 1rem; width: 100%; text-align: left; white-space: normal; border: 0; border-bottom: 1px solid var(--rule); border-radius: 0; background: none; padding: .7rem 1.25rem .75rem; }
+#rows button:hover { background: #eaece2; }
+#rows button[aria-current=true] { background: var(--raised); box-shadow: inset 4px 0 var(--ink); }
+#rows button:focus-visible { outline-offset: -3px; }
+.title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.state, .numbers:last-child { justify-self: end; }
+.state { font-size: .9rem; color: var(--tone); }
+.bar { grid-column: 1 / -1; height: 5px; background: #dde0d4; margin: .3rem 0 .2rem; }
+.bar i { display: block; height: 100%; background: var(--tone); }
+.numbers { font: .8rem var(--mono); color: var(--soft); }
+.downloading { --tone: var(--down); } .seeding, .done { --tone: var(--seed); }
+.checking, .paused, .removing { --tone: var(--wait); } .failed { --tone: var(--bad); }
+#empty { padding: 3rem 1.25rem; color: var(--soft); max-width: 34rem; }
+
+#back { display: none; }
+#status { color: var(--tone); margin-top: .2rem; }
+#actions { display: flex; flex-wrap: wrap; gap: .5rem; margin: 1rem 0 1.25rem; }
+#map { display: block; width: 100%; height: 5.5rem; }
+#legend { font-size: .875rem; color: var(--soft); margin-top: .4rem; }
+#facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .3rem 1.25rem; margin-top: 1.25rem; }
+#facts dd { overflow-wrap: anywhere; }
+#files li, #peers li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 1rem; padding: .4rem 0; border-top: 1px solid var(--rule); }
+#files span:first-child { overflow-wrap: anywhere; }
+#files li, #peers li { font-size: .925rem; }
+#files .numbers, #peers .numbers { text-align: right; align-self: center; }
+#peers .numbers { grid-column: 1 / -1; text-align: left; }
+
+dialog { border: 2px solid var(--ink); border-radius: 6px; background: var(--raised); color: inherit; width: min(30rem, calc(100% - 2rem)); padding: 1.35rem; max-height: calc(100% - 2rem); }
+dialog::backdrop { background: rgb(28 33 27 / .45); }
+dialog form { display: grid; gap: .45rem; }
+dialog h2 { margin-bottom: .5rem; }
+dialog label:not(:first-of-type) { margin-top: .45rem; }
+dialog footer { display: flex; justify-content: flex-end; gap: .5rem; margin-top: 1rem; }
+dialog footer span { flex: 1; }
+.check { display: flex; gap: .6rem; align-items: center; }
+.check input { width: 1.1rem; height: 1.1rem; accent-color: var(--ink); }
+.drop { border: 2px dashed #aeb4a4; border-radius: 4px; padding: 1.35rem 1rem; text-align: center; cursor: pointer; overflow-wrap: anywhere; }
+.drop:focus-within, .drop:hover { border-color: var(--ink); }
+.drop input { position: absolute; opacity: 0; pointer-events: none; }
+#base { font-family: var(--mono); font-size: .875rem; overflow-wrap: anywhere; }
+body.dropping::after { content: "Drop to add"; position: fixed; inset: .75rem; display: grid; place-items: center; font-size: 1.75rem; font-weight: 700; background: rgb(243 244 238 / .93); border: 3px dashed var(--ink); z-index: 5; pointer-events: none; }
+
+@media (max-width: 52rem) {
+  header { flex-wrap: wrap; gap: .5rem .75rem; padding: .7rem 1rem; }
+  nav { margin-left: auto; }
+  #rates { order: 3; width: 100%; margin: 0; justify-content: flex-start; }
+  #rates dd { text-align: left; }
+  main { grid-template-columns: minmax(0, 1fr); }
+  #tools, #rows button { padding-left: 1rem; padding-right: 1rem; }
+  #detail { display: none; border: 0; padding: 1rem 1rem 2.5rem; }
+  .picked #detail { display: block; } .picked #list { display: none; }
+  #back { display: block; margin-bottom: 1rem; }
+  input, select, textarea { font-size: 16px; }
+  button { min-height: 2.75rem; }
+}
+"###
+
+pub const SCRIPT: str = r###"'use strict'
+// Names, paths, trackers and errors come from strangers: they only ever go in as text.
+const $ = id => document.getElementById(id)
+const STATES = { checking: 'Checking files', downloading: 'Downloading', seeding: 'Seeding', done: 'Done', paused: 'Paused', failed: 'Failed', removing: 'Removing' }
+let csrf = '', torrents = [], picked = '', events = null, settings = null, detailTimer = 0, detailTurn = 0
+
+const make = (tag, cls, text) => {
+  const e = document.createElement(tag)
+  if (cls) e.className = cls
+  if (text !== undefined) e.textContent = text
+  return e
+}
+const set = (e, text) => { if (e.textContent !== text) e.textContent = text }
+const size = n => {
+  if (n < 1000) return n + ' B'
+  const units = ['kB', 'MB', 'GB', 'TB']
+  let i = 0
+  for (n /= 1000; n >= 1000 && i < 3; i++) n /= 1000
+  return (i && n < 100 ? n.toFixed(1) : Math.round(n)) + ' ' + units[i]
+}
+const rate = n => size(n) + '/s'
+const stateOf = t => t.state === 'downloading' && !t.peers ? 'Looking for peers' : STATES[t.state] || t.state
+// Rounded down, so that 100% always means everything.
+const percent = t => t.total ? Math.floor((t.total - t.left) * 1000 / t.total) / 10 : 100
+const timeLeft = t => {
+  if (t.state !== 'downloading' || !t.down_rate) return ''
+  const s = t.left / t.down_rate
+  if (s < 90) return Math.ceil(s) + ' s left'
+  if (s < 5400) return Math.round(s / 60) + ' min left'
+  return s < 172800 ? Math.round(s / 3600) + ' h left' : Math.round(s / 86400) + ' days left'
+}
+
+async function api(method, path, body) {
+  let res
+  try {
+    res = await fetch(path, { method, body, headers: { 'X-CSRF-Token': csrf } })
+  } catch { throw new Error("Can't reach torrentd.") }
+  if (res.status === 401 && path !== '/api/login') { showLogin(); throw new Error('Signed out.') }
+  const text = await res.text()
+  let data = null
+  try { data = JSON.parse(text) } catch { /* not every answer has a body */ }
+  if (!res.ok) throw new Error(data?.message || `torrentd answered ${res.status}.`)
+  return data
+}
+
+function showLogin() {
+  events?.close()
+  events = null
+  clearTimeout(detailTimer)
+  document.querySelectorAll('dialog[open]').forEach(d => d.close())
+  $('app').hidden = true
+  $('login').hidden = false
+  $('password').focus()
+}
+
+function showApp() {
+  $('login').hidden = true
+  $('app').hidden = false
+  events?.close()
+  events = new EventSource('/api/events')
+  events.onmessage = e => { $('offline').hidden = true; torrents = JSON.parse(e.data).torrents; render() }
+  events.onerror = () => {
+    $('offline').hidden = false
+    // The browser gives up for good on an error answer, such as after a restart ended the session.
+    if (events?.readyState === EventSource.CLOSED) setTimeout(start, 3000)
+  }
+}
+
+async function start() {
+  try { csrf = (await api('GET', '/api/session')).csrf; showApp() } catch (e) {
+    if ($('login').hidden) { $('offline').hidden = false; $('app').hidden = false; setTimeout(start, 3000) }
+  }
+}
+
+$('login').onsubmit = async e => {
+  e.preventDefault()
+  const button = $('login').querySelector('button')
+  button.disabled = true
+  set($('login-error'), '')
+  try {
+    csrf = (await api('POST', '/api/login', JSON.stringify({ password: $('password').value }))).csrf
+    $('password').value = ''
+    showApp()
+  } catch (err) { set($('login-error'), err.message) }
+  button.disabled = false
+}
+
+// The list. Rows are kept and changed in place, so focus and scrolling survive updates.
+const rows = new Map()
+function row(t) {
+  let r = rows.get(t.hash)
+  if (!r) {
+    const li = make('li'), button = make('button')
+    r = { li, button, title: make('span', 'title'), state: make('span', 'state'), fill: make('i'), left: make('span', 'numbers'), right: make('span', 'numbers') }
+    const bar = make('span', 'bar')
+    bar.append(r.fill)
+    button.append(r.title, r.state, bar, r.left, r.right)
+    button.onclick = () => pick(t.hash)
+    li.append(button)
+    rows.set(t.hash, r)
+  }
+  const done = percent(t)
+  r.button.className = t.state
+  r.button.setAttribute('aria-current', String(t.hash === picked))
+  set(r.title, t.name)
+  set(r.state, stateOf(t))
+  if (r.done !== done) { r.fill.style.width = done + '%'; r.done = done }
+  set(r.left, t.left ? `${done}% of ${size(t.total)}` : size(t.total))
+  set(r.right, [t.down_rate && `down ${rate(t.down_rate)}`, t.up_rate && `up ${rate(t.up_rate)}`, timeLeft(t)].filter(Boolean).join(', '))
+  return r.li
+}
+
+function render() {
+  set($('down'), rate(torrents.reduce((n, t) => n + t.down_rate, 0)))
+  set($('up'), rate(torrents.reduce((n, t) => n + t.up_rate, 0)))
+  const word = $('filter').value.trim().toLowerCase(), only = $('only').value
+  const shown = torrents.filter(t => t.name.toLowerCase().includes(word) && (!only || t.state === only))
+    .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }) || (a.hash < b.hash ? -1 : 1))
+  const items = shown.map(row), list = $('rows')
+  items.forEach((li, i) => { if (list.children[i] !== li) list.insertBefore(li, list.children[i] || null) })
+  while (list.children.length > items.length) list.lastChild.remove()
+  const here = new Set(torrents.map(t => t.hash))
+  for (const hash of rows.keys()) if (!here.has(hash)) rows.delete(hash)
+  $('empty').hidden = shown.length > 0
+  set($('empty'), torrents.length ? 'No torrent matches.' : 'No torrents yet. Drop a .torrent file anywhere on this page to add one.')
+  if (picked && !here.has(picked)) pick('')
+  renderOne()
+}
+
+function pick(hash) {
+  const before = picked
+  picked = hash
+  $('app').classList.toggle('picked', !!hash)
+  clearTimeout(detailTimer)
+  if (hash !== before) {
+    for (const id of ['files', 'peers', 'facts']) $(id).replaceChildren()
+    drawMap(null)
+    $('detail').scrollTop = 0
+  }
+  for (const [h, r] of rows) r.button.setAttribute('aria-current', String(h === hash))
+  renderOne()
+  if (hash) { loadDetail(); $('name').focus({ preventScroll: true }) } else rows.get(before)?.button.focus()
+}
+
+function renderOne() {
+  const t = torrents.find(t => t.hash === picked)
+  $('none').hidden = !!t
+  $('one').hidden = !t
+  if (!t) return
+  $('one').className = t.state
+  set($('name'), t.name)
+  set($('status'), [stateOf(t), `${percent(t)}%`, timeLeft(t)].filter(Boolean).join(', '))
+  $('why').hidden = !t.error
+  set($('why'), t.error)
+  const stopped = t.state === 'paused' || t.state === 'failed'
+  set($('toggle'), t.state === 'failed' ? 'Try again' : stopped ? 'Start' : 'Pause')
+  $('toggle').value = stopped ? 'start' : 'pause'
+  for (const id of ['toggle', 'recheck', 'open-remove']) $(id).disabled = t.state === 'removing'
+}
+
+async function loadDetail() {
+  const hash = picked, turn = ++detailTurn
+  try {
+    const d = await api('GET', `/api/torrents/${hash}`)
+    if (turn !== detailTurn || hash !== picked) return
+    const t = torrents.find(t => t.hash === hash)
+    if (t) renderDetail(d, t)
+  } catch { /* the next try or the live updates will tell */ }
+  if (turn === detailTurn && picked && events) detailTimer = setTimeout(loadDetail, 1500)
+}
+
+function renderDetail(d, t) {
+  drawMap(d.map)
+  set($('legend'), `${d.held.toLocaleString()} of ${d.pieces.toLocaleString()} pieces, ${size(d.piece_len)} each`)
+  $('map').setAttribute('aria-label', $('legend').textContent)
+  const facts = [['Size', size(t.total)], ['Downloaded', size(t.downloaded)], ['Uploaded', size(t.uploaded)], ['Folder', d.folder],
+    ['Tracker', t.tracker], ['Privacy', d.private ? 'Private' : 'Public'], ['Hash', t.hash]]
+  $('facts').replaceChildren(...facts.flatMap(([k, v]) => [make('dt', '', k), make('dd', '', v)]))
+  const files = d.files.slice(0, 500).map(f => {
+    const li = make('li')
+    li.append(make('span', '', f.path), make('span', 'numbers', f.done === f.len ? size(f.len) : `${Math.floor(f.done * 100 / f.len)}% of ${size(f.len)}`))
+    return li
+  })
+  if (d.files.length > 500) files.push(make('li', 'hint', `and ${d.files.length - 500} more`))
+  $('files').replaceChildren(...files)
+  const peers = d.peers.map(p => {
+    const li = make('li')
+    li.append(make('span', '', p.address), make('span', '', p.client), make('span', 'numbers', `has ${p.has}%, received ${size(p.received)}, sent ${size(p.sent)}`))
+    return li
+  })
+  $('peers').replaceChildren(...(peers.length ? peers : [make('li', 'hint', 'Not connected to anyone.')]))
+}
+
+// Each cell is an equal share of the torrent, as dark as the part of it we hold.
+let lastMap = null
+function drawMap(map) {
+  lastMap = map
+  const c = $('map'), scale = devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight
+  if (!w) return
+  c.width = w * scale
+  c.height = h * scale
+  const g = c.getContext('2d')
+  g.scale(scale, scale)
+  const lines = 6, n = map ? map.length : 240, across = Math.ceil(n / lines), cw = w / across, ch = h / lines
+  const tone = getComputedStyle($('one')).getPropertyValue('--tone').trim() || '#23714a'
+  for (let i = 0; i < n; i++) {
+    const x = (i % across) * cw, y = Math.floor(i / across) * ch
+    g.globalAlpha = 1
+    g.fillStyle = '#dde0d4'
+    g.fillRect(x, y, cw - 1, ch - 1)
+    if (map && map[i]) { g.globalAlpha = .25 + .75 * map[i] / 100; g.fillStyle = tone; g.fillRect(x, y, cw - 1, ch - 1) }
+  }
+}
+addEventListener('resize', () => drawMap(lastMap))
+
+const act = async (path, method = 'POST') => {
+  try { await api(method, path) } catch (e) { $('why').hidden = false; set($('why'), e.message) }
+}
+$('toggle').onclick = () => act(`/api/torrents/${picked}/${$('toggle').value}`)
+$('recheck').onclick = () => act(`/api/torrents/${picked}/recheck`)
+$('back').onclick = () => pick('')
+$('filter').oninput = $('only').onchange = render
+
+// Dialogs. Closing any of them changes nothing.
+document.querySelectorAll('[data-close]').forEach(b => { b.onclick = () => b.closest('dialog').close() })
+
+$('open-remove').onclick = () => {
+  set($('remove-name'), $('name').textContent)
+  $('remove-data').checked = false
+  set($('remove-error'), '')
+  $('remove').dataset.hash = picked
+  $('remove').showModal()
+}
+$('remove').querySelector('form').onsubmit = async e => {
+  e.preventDefault()
+  try {
+    await api('DELETE', `/api/torrents/${$('remove').dataset.hash}?data=${$('remove-data').checked ? 1 : 0}`)
+    $('remove').close()
+  } catch (err) { set($('remove-error'), err.message) }
+}
+
+let chosen = []
+const choose = files => {
+  chosen = [...files]
+  set($('picked'), chosen.length ? chosen.map(f => f.name).join(', ') : 'Choose .torrent files, or drop them anywhere on the page')
+  $('add-go').disabled = !chosen.length
+}
+async function openAdd(files) {
+  choose(files)
+  $('files-in').value = ''
+  $('add-error').replaceChildren()
+  $('paused').checked = false
+  if (!$('add').open) $('add').showModal()
+  try { settings = await api('GET', '/api/settings'); set($('base'), settings.folder) } catch (e) { $('add-error').replaceChildren(make('li', '', e.message)) }
+}
+$('open-add').onclick = () => openAdd([])
+$('files-in').onchange = () => choose($('files-in').files)
+$('add').querySelector('form').onsubmit = async e => {
+  e.preventDefault()
+  $('add-go').disabled = true
+  const query = `?paused=${$('paused').checked ? 1 : 0}&folder=${encodeURIComponent($('folder').value.trim())}`
+  const failed = [], why = []
+  for (const f of chosen) {
+    try { await api('POST', '/api/torrents' + query, f) } catch (err) { failed.push(f); why.push(make('li', '', `${f.name}: ${err.message}`)) }
+  }
+  // Those that went in must not be sent again.
+  choose(failed)
+  $('add-error').replaceChildren(...why)
+  if (!failed.length) $('add').close()
+}
+
+const carriesFiles = e => !$('app').hidden && [...(e.dataTransfer?.types || [])].includes('Files')
+let depth = 0
+addEventListener('dragenter', e => { if (carriesFiles(e)) { depth++; document.body.classList.add('dropping') } })
+addEventListener('dragleave', e => { if (carriesFiles(e) && --depth <= 0) { depth = 0; document.body.classList.remove('dropping') } })
+addEventListener('dragover', e => { if (carriesFiles(e)) e.preventDefault() })
+addEventListener('drop', e => {
+  if (!carriesFiles(e)) return
+  e.preventDefault()
+  depth = 0
+  document.body.classList.remove('dropping')
+  document.querySelectorAll('dialog[open]').forEach(d => { if (d.id !== 'add') d.close() })
+  openAdd(e.dataTransfer.files)
+})
+
+$('open-settings').onclick = async () => {
+  set($('settings-error'), '')
+  try { settings = await api('GET', '/api/settings') } catch { return }
+  for (const id of ['max_down', 'max_up', 'max_peers']) $(id).value = settings[id]
+  $('private_trackers').value = settings.private_trackers.join('\n')
+  set($('fixed'), `Downloads go to ${settings.folder}. Change that with torrentd settings folder, on the machine itself.`)
+  $('settings').showModal()
+}
+$('settings').querySelector('form').onsubmit = async e => {
+  e.preventDefault()
+  const next = { ...settings, private_trackers: $('private_trackers').value.split(/[\s,]+/).filter(Boolean) }
+  for (const id of ['max_down', 'max_up', 'max_peers']) next[id] = Number($(id).value)
+  try { await api('PUT', '/api/settings', JSON.stringify(next)); $('settings').close() } catch (err) { set($('settings-error'), err.message) }
+}
+$('logout').onclick = async () => { try { await api('POST', '/api/logout'); showLogin() } catch (e) { set($('settings-error'), e.message) } }
+
+start()
+"###

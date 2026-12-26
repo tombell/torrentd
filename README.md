@@ -2,7 +2,7 @@
 
 A BitTorrent daemon with a web UI, written in [Blood](https://github.com/anomalyco/blood). It runs in the background on macOS.
 
-> Early work: the daemon and command line are usable. The web UI and magnet links aren't there yet. See [Phases](#phases).
+> Early work: the daemon and command line are usable. Magnet links aren't there yet. See [Phases](#phases).
 
 ## Use
 
@@ -49,7 +49,7 @@ Choices worth knowing:
 | 2 | Downloading, private torrent rules, no tracker requests to local addresses | Done |
 | 3 | Seeding, limits, crash recovery | Done |
 | 4 | Daemon, JSON API, CLI, launchd | Done, except the reboot test |
-| 5 | Web UI | |
+| 5 | Web UI | Done |
 | 6 | Magnets, DHT, peer exchange | |
 | 7 | Hardening: a week with 50 torrents | |
 
@@ -61,6 +61,7 @@ Later: Linux, uTP, port mapping, local discovery, protocol encryption, BitTorren
 blood check
 blood lint
 blood test
+sh scripts/embed.sh                                  # after changing ui/
 mkdir -p build && blood build torrentd.main -o build/torrentd
 build/torrentd download FILE.torrent FOLDER          # one torrent, without the daemon; --seed keeps uploading
 build/torrentd info FILE.torrent
@@ -76,4 +77,5 @@ build/torrentd verify FILE.torrent FOLDER
 | `pkg/tracker` | HTTP and UDP tracker messages |
 | `pkg/swarm` | Which blocks to ask which peer for, and who may download from us |
 | `pkg/native` | C calls |
+| `ui` | The web UI, in plain HTML, CSS and JavaScript |
 | `app` | The daemon and command line |

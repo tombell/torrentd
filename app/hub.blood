@@ -93,6 +93,8 @@ pub struct Detail {
     pub pieces: u64 = 0
     pub piece_len: u64 = 0
     pub held: u64 = 0
+    /// How much is held of each equal share of the pieces, in percent.
+    pub map: Vec<u8> = []
     pub private: bool = false
     pub trackers: Vec<str> = []
     pub files: Vec<FileView> = []

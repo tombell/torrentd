@@ -4,11 +4,6 @@
 /// A browser's changes must also carry the session's token, which other sites can't read.
 namespace torrentd
 
-const PAGE: str = """
-    <!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width">
-    <title>torrentd</title><h1>torrentd</h1><p>The web UI comes later. Use the torrentd command.
-    """
-
 const HOME: u32 = 1
 const LOGIN: u32 = 2
 const LOGOUT: u32 = 3
@@ -21,6 +16,8 @@ const ACT: u32 = 9
 const REMOVE: u32 = 10
 const SETTINGS: u32 = 11
 const CHANGE: u32 = 12
+const CSS: u32 = 13
+const JS: u32 = 14
 
 const COOKIE: str = "torrentd"
 /// How long a request waits for the engine to describe a torrent.
@@ -72,7 +69,7 @@ priv fn gate(f: Front, req: http.Request) -> Option<http.Response> needs { std.s
         let from = (origin.split_once("://") ?? { return .Some(refuse(403, "Bad origin.")) }).after
         if std.text.lower(from) != std.text.lower(req.header("host") ?? "") { return .Some(refuse(403, "Bad origin.")) }
     }
-    if req.route_id == HOME || req.route_id == LOGIN || req.route_id == http.NO_ROUTE { return .None }
+    if req.route_id == HOME || req.route_id == CSS || req.route_id == JS || req.route_id == LOGIN || req.route_id == http.NO_ROUTE { return .None }
     match who(f, req) {
         .Nobody => .Some(refuse(401, "Sign in first.")),
         .Owner => .None,
@@ -198,6 +195,8 @@ priv fn on_change(f: Front, hub: Hub, req: http.Request) -> http.Response needs 
 pub layer Web(f: view Front, hub: view Hub): http.Exchange needs { http.SseHub, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", HOME)?
+        b.add(.Get, "/style.css", CSS)?
+        b.add(.Get, "/app.js", JS)?
         b.add(.Post, "/api/login", LOGIN, http.RoutePolicy { max_body: .Some(4096) })?
         b.add(.Post, "/api/logout", LOGOUT)?
         b.add(.Get, "/api/session", SESSION)?
@@ -221,7 +220,9 @@ pub layer Web(f: view Front, hub: view Hub): http.Exchange needs { http.SseHub, 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if http.unmatched_response(req) is .Some(res) { return .Reply(move res) }
         match req.route_id {
-            HOME => .Reply(http.Response.text(200, PAGE.clone()).with_content_type("text/html; charset=utf-8")),
+            HOME => .Reply(http.Response.text(200, INDEX.clone()).with_content_type("text/html; charset=utf-8")),
+            CSS => .Reply(http.Response.text(200, STYLE.clone()).with_content_type("text/css; charset=utf-8")),
+            JS => .Reply(http.Response.text(200, SCRIPT.clone()).with_content_type("text/javascript; charset=utf-8")),
             LOGIN => .Reply(on_login(f, req)),
             LOGOUT => {
                 f.auth.sign_out(cookie_value(req.header("cookie") ?? "", COOKIE))
@@ -246,7 +247,7 @@ pub layer Web(f: view Front, hub: view Hub): http.Exchange needs { http.SseHub, 
 
     fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
         for (name, value) in [
-            ("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'"),
+            ("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'"),
             ("X-Content-Type-Options", "nosniff"),
             ("Referrer-Policy", "no-referrer"),
             ("Cache-Control", "no-store"),

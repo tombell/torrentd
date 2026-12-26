@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#f3f4ee">
+<title>torrentd</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+
+<form id="login" hidden>
+  <h1>torrentd</h1>
+  <input name="username" autocomplete="username" value="torrentd" hidden>
+  <label for="password">Password</label>
+  <input id="password" type="password" autocomplete="current-password" required>
+  <p class="error" id="login-error" role="alert"></p>
+  <button class="main">Sign in</button>
+</form>
+
+<div id="app" hidden>
+  <header>
+    <h1>torrentd</h1>
+    <dl id="rates">
+      <div><dt>Down</dt><dd id="down">0 B/s</dd></div>
+      <div><dt>Up</dt><dd id="up">0 B/s</dd></div>
+    </dl>
+    <nav>
+      <button id="open-settings">Settings</button>
+      <button id="open-add" class="main">Add torrent</button>
+    </nav>
+  </header>
+  <p id="offline" role="status" hidden>Lost the connection to torrentd. Trying again.</p>
+  <main>
+    <section id="list" aria-label="Torrents">
+      <div id="tools">
+        <input id="filter" type="search" placeholder="Filter by name" aria-label="Filter by name">
+        <select id="only" aria-label="Show">
+          <option value="">All</option>
+          <option value="downloading">Downloading</option>
+          <option value="seeding">Seeding</option>
+          <option value="paused">Paused</option>
+          <option value="failed">Failed</option>
+        </select>
+      </div>
+      <ul id="rows"></ul>
+      <p id="empty" hidden></p>
+    </section>
+    <section id="detail" aria-label="Details">
+      <p id="none">Pick a torrent to see its pieces, files and peers.</p>
+      <article id="one" hidden>
+        <button id="back">Back to the list</button>
+        <h2 id="name" tabindex="-1"></h2>
+        <p id="status"></p>
+        <p id="why" class="error" hidden></p>
+        <div id="actions">
+          <button id="toggle">Pause</button>
+          <button id="recheck">Check files</button>
+          <button id="open-remove">Remove</button>
+        </div>
+        <canvas id="map" role="img"></canvas>
+        <p id="legend"></p>
+        <dl id="facts"></dl>
+        <h3>Files</h3>
+        <ul id="files"></ul>
+        <h3>Peers</h3>
+        <ul id="peers"></ul>
+      </article>
+    </section>
+  </main>
+</div>
+
+<dialog id="add" aria-labelledby="add-title">
+  <form method="dialog">
+    <h2 id="add-title">Add torrents</h2>
+    <label class="drop" id="drop"><input id="files-in" type="file" accept=".torrent,application/x-bittorrent" multiple><span id="picked">Choose .torrent files, or drop them anywhere on the page</span></label>
+    <label for="folder">Folder inside <span id="base"></span></label>
+    <input id="folder" placeholder="Leave empty for the folder itself" autocapitalize="off" spellcheck="false">
+    <label class="check"><input id="paused" type="checkbox"> Don't start yet</label>
+    <ul class="error" id="add-error" role="alert"></ul>
+    <footer><button type="button" data-close>Cancel</button><button class="main" id="add-go">Add</button></footer>
+  </form>
+</dialog>
+
+<dialog id="remove" aria-labelledby="remove-title">
+  <form method="dialog">
+    <h2 id="remove-title">Remove this torrent?</h2>
+    <p id="remove-name"></p>
+    <label class="check"><input id="remove-data" type="checkbox"> Delete its downloaded files too</label>
+    <p class="error" id="remove-error" role="alert"></p>
+    <footer><button type="button" data-close>Keep it</button><button class="danger" id="remove-go">Remove</button></footer>
+  </form>
+</dialog>
+
+<dialog id="settings" aria-labelledby="settings-title">
+  <form method="dialog">
+    <h2 id="settings-title">Settings</h2>
+    <label for="max_down">Download limit, KiB/s</label>
+    <input id="max_down" type="number" min="0" max="1000000000" required>
+    <label for="max_up">Upload limit, KiB/s</label>
+    <input id="max_up" type="number" min="0" max="1000000000" required>
+    <p class="hint">0 means no limit.</p>
+    <label for="max_peers">Most connections</label>
+    <input id="max_peers" type="number" min="1" max="2000" required>
+    <label for="private_trackers">Private trackers allowed, one host per line</label>
+    <textarea id="private_trackers" rows="3" autocapitalize="off" spellcheck="false"></textarea>
+    <p class="hint">Only add a tracker that accepts torrentd. Others may ban your account.</p>
+    <p class="hint" id="fixed"></p>
+    <p class="error" id="settings-error" role="alert"></p>
+    <footer><button type="button" id="logout">Sign out</button><span></span><button type="button" data-close>Cancel</button><button class="main" id="settings-go">Save</button></footer>
+  </form>
+</dialog>
+</html>

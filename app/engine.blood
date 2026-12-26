@@ -35,6 +35,8 @@ const MAX_ASK_LEN: u64 = 131_072
 /// Unsent bytes that mark a peer as not reading at all.
 const MAX_OUTBOX: u64 = 4_194_304
 const SAVE_NS: u64 = 60 * SECOND
+/// Cells in the picture of a torrent's pieces.
+const MAP_CELLS: u64 = 360
 /// No torrent, on a connection that hasn't named one yet.
 const NONE: u64 = std.u64.MAX
 /// Addresses kept away for sending bad data.
@@ -632,6 +634,7 @@ priv fn describe_torrent(e: Engine, hash: [u8; 20], ask: u64) -> Detail {
     out.pieces = e.torrents[t].pieces
     out.piece_len = e.torrents[t].piece_len
     out.held = held.count()
+    out.map = piece_map(held)
     out.trackers = [tracker_host(u) for u in e.torrents[t].urls]
     for c in e.conns {
         if c.phase != .Open || c.torrent != t { continue }
@@ -640,6 +643,20 @@ priv fn describe_torrent(e: Engine, hash: [u8; 20], ask: u64) -> Detail {
             address, client: client_name(c.peer_id), has: e.torrents[t].swarm.count(c.peer) * 100 / out.pieces,
             sent: c.queued - std.num.min(c.queued, c.outbox.len()), received: c.received, incoming: c.known is .None,
         })
+    }
+    out
+}
+
+/// How much of each equal share of the pieces is held, in percent, for a picture of fixed size.
+fn piece_map(held: storage.Bitfield) -> Vec<u8> {
+    let cells = std.num.min(held.len(), MAP_CELLS)
+    let out: Vec<u8> = Vec.with_capacity(cells)
+    for i in 0..cells {
+        let from = i * held.len() / cells
+        let to = (i + 1) * held.len() / cells
+        let n: u64 = 0
+        for p in from..to { if held.get(p) { n += 1 } }
+        out.push((n * 100 / (to - from)).to_u8())
     }
     out
 }
@@ -699,7 +716,7 @@ priv fn on_reply(mut e: Engine, hub: Hub, t: u64, event: tracker.Event, reply: R
             e.torrents[t].event = .None
             e.torrents[t].misses = 0
             e.torrents[t].ask_at = now + r.interval_s * SECOND
-            e.torrents[t].tracker = "${r.peers.len()} peers from ${tracker_host(e.torrents[t].urls[e.torrents[t].url])}"
+            e.torrents[t].tracker = "${r.peers.len()} ${if r.peers.len() == 1 { "peer" } else { "peers" }} from ${tracker_host(e.torrents[t].urls[e.torrents[t].url])}"
             for addr in r.peers {
                 if e.torrents[t].known.len() == MAX_KNOWN { break }
                 if !hub.policy.may_reach(addr.ip()) { continue }
