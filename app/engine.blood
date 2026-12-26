@@ -20,6 +20,8 @@ const MAX_KNOWN: u64 = 2000
 const DIAL_NS: u64 = 10 * SECOND
 /// A peer that owes us a block for this long is dropped.
 const STALL_NS: u64 = 45 * SECOND
+/// Two connections with one peer opened this close together were dialled by both at once.
+const CROSSED_NS: u64 = 10 * SECOND
 /// A silent peer is dropped after this, and we send something at least every `KEEP_ALIVE_NS`.
 const SILENT_NS: u64 = 150 * SECOND
 const KEEP_ALIVE_NS: u64 = 90 * SECOND
@@ -45,9 +47,10 @@ const NO_INFO_NS: u64 = 90 * SECOND
 const TELL_NS: u64 = 60 * SECOND
 const HEAR_NS: u64 = 30 * SECOND
 const MAX_TOLD: u64 = 50
-/// How often a torrent's peers are looked up in the DHT, and how often while it has none.
+/// How often a torrent's peers are looked up in the DHT. While it still needs data and has no
+/// peer, the first few times come sooner, each twice as long after the one before.
 const SEARCH_NS: u64 = 900 * SECOND
-const EAGER_SEARCH_NS: u64 = 120 * SECOND
+const EAGER_SEARCH_NS: u64 = 20 * SECOND
 /// Datagrams read in one turn.
 const MAX_DATAGRAMS: u64 = 200
 const SAVE_NODES_NS: u64 = 600 * SECOND
@@ -118,6 +121,7 @@ priv struct Conn {
     info_len: u64 = 0
     info_asked: u64 = 0
     info_at: u64 = 0
+    opened_at: u64 = 0
     /// Whether the peer got such a value from us. It hangs up when it has all of it, to start over.
     informed: bool = false
     /// Addresses the peer heard from us, when it may hear more, and when we listen to it again.
@@ -154,6 +158,7 @@ priv struct Torrent {
     /// How long its `info` value is, if others may have it.
     info_len: u64 = 0
     search_at: u64 = 0
+    searches: u64 = 0
     name: str
     info_hash: [u8; 20]
     pieces: u64
@@ -606,8 +611,11 @@ priv fn tick_dht(mut e: Engine, hub: Hub, now: u64) needs { std.sys.Net } {
     for t in 0..e.torrents.len() {
         if !e.torrents[t].open || now < e.torrents[t].search_at || !is_active(e, t) { continue }
         if e.node.search(e.torrents[t].info_hash, .Some(e.port), now, mut out) {
-            let eager = e.torrents[t].state == .Fetching || e.torrents[t].known.is_empty()
-            e.torrents[t].search_at = now + if eager { EAGER_SEARCH_NS } else { SEARCH_NS }
+            // Our own address is often the only one found, so what counts is who we're connected to.
+            let alone = for c in e.conns { if c.phase == .Open && c.torrent == t { break false } } else { true }
+            let eager = alone && e.torrents[t].state != .Done
+            e.torrents[t].search_at = now + if eager { std.num.min(EAGER_SEARCH_NS << std.num.min(e.torrents[t].searches, 6), SEARCH_NS) } else { SEARCH_NS }
+            e.torrents[t].searches += 1
         }
     }
     send_all(e, hub, out)
@@ -694,13 +702,18 @@ priv fn on_message(mut e: Engine, hub: Hub, slot: u64, msg: wire.Message, b: [u8
     }
 }
 
+priv fn is_lower(a: [u8; 20], b: [u8; 20]) -> bool {
+    for i in 0..20 { if a[i] != b[i] { return a[i] < b[i] } }
+    false
+}
+
 /// Our handshake for torrent `t`.
 priv fn shake(mut e: Engine, slot: u64, t: u64) {
     wire.push_handshake(mut e.conns[slot].outbox, wire.Handshake { info_hash: e.torrents[t].info_hash, peer_id: e.peer_id, extended: true, dht: e.dht_on && e.torrents[t].open })
 }
 
 /// Takes a peer's handshake, answering it if the peer dialled us. Answers `false` to hang up.
-priv fn greet(mut e: Engine, slot: u64, h: wire.Handshake, now: u64) -> bool {
+priv fn greet(mut e: Engine, slot: u64, h: wire.Handshake, now: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
     let .Some(t) = find_torrent(e, h.info_hash) else { return false }
     let dialled = e.conns[slot].known is .Some(_)
     if dialled && e.conns[slot].torrent != t { return false }
@@ -708,11 +721,17 @@ priv fn greet(mut e: Engine, slot: u64, h: wire.Handshake, now: u64) -> bool {
     if !is_active(e, t) || h.peer_id == e.peer_id { return false }
     if e.torrents[t].state == .Fetching && !h.extended { return false }
     let peers: u64 = 0
-    for c in e.conns {
-        if c.phase == .Open && c.torrent == t {
-            if c.peer_id == h.peer_id { return false }
-            peers += 1
+    for i in 0..e.conns.len() {
+        if e.conns[i].phase != .Open || e.conns[i].torrent != t { continue }
+        if e.conns[i].peer_id == h.peer_id {
+            // When both sides dialled, each must keep the same one, or none is left: the one that the
+            // side with the lower id dialled.
+            let crossed = dialled != (e.conns[i].known is .Some(_)) && now - e.conns[i].opened_at < CROSSED_NS
+            if !crossed || dialled != is_lower(e.peer_id, h.peer_id) { return false }
+            drop_conn(mut e, i, false, now)
+            continue
         }
+        peers += 1
     }
     if peers >= 2 * MAX_PEERS { return false }
     if !dialled { shake(mut e, slot, t) }
@@ -723,13 +742,14 @@ priv fn greet(mut e: Engine, slot: u64, h: wire.Handshake, now: u64) -> bool {
     if e.conns[slot].known is .Some(k) { e.torrents[t].known[k].fails = 0 }
     if e.torrents[t].swarm.held().count() > 0 { wire.push_bitfield(mut e.conns[slot].outbox, e.torrents[t].swarm.held().as_bytes()) }
     e.conns[slot].info_at = now
+    e.conns[slot].opened_at = now
     if h.extended { wire.push_extended(mut e.conns[slot].outbox, 0, extend.hello(e.torrents[t].info_len, e.torrents[t].open)) }
     if h.dht && e.dht_on && e.torrents[t].open { wire.push_port(mut e.conns[slot].outbox, e.port) }
     true
 }
 
 /// Handles everything whole in a connection's inbox. Answers `false` when the peer must go.
-priv fn read_inbox(mut e: Engine, hub: Hub, slot: u64, now: u64) -> bool needs { std.sys.Net } {
+priv fn read_inbox(mut e: Engine, hub: Hub, slot: u64, now: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
     let inbox = std.mem.replace(mut e.conns[slot].inbox, std.bytes.Bytes.new())
     let at: u64 = 0
     let ok = try {
@@ -1190,6 +1210,8 @@ priv fn on_tick(mut e: Engine, hub: Hub, now: u64) needs { std.sys.Net, std.sys.
     }
     tick_dht(mut e, hub, now)
     let used = used_conns(e)
+    // The rest is for peers that dial us, or a flood of dead addresses would shut them out.
+    let most_dialled = e.max_conns - e.max_conns / 4
     for t in 0..e.torrents.len() {
         let tor = e.torrents[t]
         let due = !tor.asking && !tor.urls.is_empty() && now >= tor.ask_at
@@ -1231,7 +1253,7 @@ priv fn on_tick(mut e: Engine, hub: Hub, now: u64) needs { std.sys.Net, std.sys.
         let open: u64 = 0
         for k in e.torrents[t].known { if k.connected { open += 1 } }
         for k in 0..e.torrents[t].known.len() {
-            if open >= MAX_PEERS || used >= e.max_conns { break }
+            if open >= MAX_PEERS || used >= most_dialled { break }
             let known = e.torrents[t].known[k]
             let useless = known.seed && e.torrents[t].state == .Done
             if !known.connected && !known.banned && !useless && now >= known.next_at {
