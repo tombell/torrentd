@@ -1,4 +1,4 @@
-# torrentd
+# ![torrentd](docs/assets/banner.svg)
 
 A BitTorrent daemon with a web UI, written in [Blood](https://github.com/anomalyco/blood). It runs in the background on macOS.
 

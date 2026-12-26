@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 216" role="img" aria-labelledby="title">
+  <title id="title">torrentd</title>
+  <rect width="960" height="216" fill="#f3f4ee"/>
+
+  <!-- torrentd -->
+  <g fill="#1c211b" fill-rule="evenodd" transform="translate(64 152) scale(1.2)">
+    <path id="t" d="M0-57H10V-74L26-78V-57H41V-44H26V-20Q26-10 40-14V-1C21 5 10-2 10-19V-44H0Z"/>
+    <path d="M75-59C116-59 116 2 75 2S34-59 75-59ZM75-45C56-45 56-12 75-12S94-45 75-45Z"/>
+    <path id="r" d="M114 0V-57H129V-46Q134-60 150-58V-42C136-44 130-37 130-25V0Z"/>
+    <use href="#r" x="43"/>
+    <path transform="translate(2)" d="M253-23H212C214-10 230-7 241-17L251-8C235 10 196 4 196-28C196-46 208-59 225-59C245-59 255-44 253-23ZM212-34H238C237-50 214-50 212-34Z"/>
+    <path d="M262 0V-57H277V-49C289-66 317-61 317-35V0H301V-31C301-50 278-49 278-31V0Z"/>
+    <use href="#t" x="323"/>
+    <path d="M413-82H429V0H414V-8C399 11 368 2 368-28C368-58 398-68 413-50ZM399-45C379-45 379-12 399-12S419-45 399-45Z"/>
+  </g>
+
+  <!-- Pieces in transit -->
+  <g fill="none" stroke-width="15" stroke-dasharray="15 4">
+    <path stroke="#d3d7ca" d="M691 60.5H744M644 79.5H678M708 98.5H761M634 136.5H687M693 155.5H727"/>
+    <path stroke="#1a5fae" d="M760 60.5H794M701 79.5H716M741 79.5H794M651 98.5H685M779 98.5H794M680 117.5H695M722 117.5H775M694 136.5H728M760 136.5H794M654 155.5H669M741 155.5H775"/>
+    <!-- Completed pieces -->
+    <path stroke="#23714a" d="M798 60.5H851M798 79.5H851M798 98.5H889M779 117.5H889M798 136.5H889M779 155.5H889"/>
+  </g>
+  <path fill="#23714a" d="M855 53L889 87H855Z"/>
+</svg>
