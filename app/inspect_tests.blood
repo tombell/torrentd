@@ -1,0 +1,11 @@
+namespace torrentd
+
+test "a tracker is shown without its passkey" {
+    assert tracker_host("https://t.example:443/SECRET/announce") == "t.example:443"
+    assert tracker_host("https://user:SECRET@t.example?passkey=SECRET") == "t.example"
+    assert tracker_host("udp://t.example:1337") == "t.example:1337"
+}
+
+test "names can't send escape sequences to the terminal" {
+    assert printable("a\u{1b}[2Jé\n") == "a?[2Jé?"
+}

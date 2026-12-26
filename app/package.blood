@@ -3,6 +3,8 @@ Package {
     version: "0.0.1"
     entry: "torrentd.main"
     deps: [
+        Dep { name: "metainfo" }
+        Dep { name: "storage" }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

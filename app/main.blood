@@ -1,6 +1,5 @@
-/// Phase 0 spike: the engine loop, workers and HTTP server in one process, stopped by a signal.
-///
-///   torrentd [TRACKER_URL]
+/// The command line, and `serve`: the engine loop, workers and HTTP server in one process, stopped
+/// by a signal.
 ///
 /// `TORRENTD_WEB_PORT` (9191) and `TORRENTD_PEER_PORT` (51500) choose the ports, both on loopback.
 namespace torrentd
@@ -58,16 +57,35 @@ pub fn run(tracker: Option<str>, web_port: u16, peer_port: u16) needs { std.sys.
     }
 }
 
+const USAGE: str = """
+    usage: torrentd serve [TRACKER_URL]          run the daemon
+           torrentd info FILE.torrent|MAGNET     describe a torrent
+           torrentd verify FILE.torrent FOLDER   check downloaded data against a torrent
+    """
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
+        let verb = args.get_cloned(0) ?? ""
         try {
-            run(args.get_cloned(0), port_from("TORRENTD_WEB_PORT", 9191), port_from("TORRENTD_PEER_PORT", 51500))?
-            std.sys.Stdio.eprintln("torrentd: stopped cleanly")
-            0
+            if verb == "serve" && args.len() <= 2 {
+                run(args.get_cloned(1), port_from("TORRENTD_WEB_PORT", 9191), port_from("TORRENTD_PEER_PORT", 51500))?
+                std.sys.Stdio.eprintln("torrentd: stopped cleanly")
+                0
+            } else if verb == "info" && args.len() == 2 {
+                std.sys.Stdio.write_out(std.bytes.of_str(describe(args[1])?))?
+                0
+            } else if verb == "verify" && args.len() == 3 {
+                verify(args[1], args[2])?
+            } else {
+                std.sys.Stdio.eprintln(USAGE)
+                2
+            }
         } catch {
             std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("torrentd: $kind $path"); 1 },
             WebFailed { detail } => { std.sys.Stdio.eprintln("torrentd: web server: $detail"); 1 },
+            metainfo.Refused { why } => { std.sys.Stdio.eprintln("torrentd: refused: $why"); 1 },
+            storage.Unsafe { path } => { std.sys.Stdio.eprintln("torrentd: not a plain file or folder: $path"); 1 },
         }
     }
 }

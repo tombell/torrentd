@@ -23,7 +23,7 @@ Choices worth knowing:
 | # | Scope | Status |
 |---|---|---|
 | 0 | Spike: engine loop, workers, HTTP server, HTTPS tracker request | Done |
-| 1 | Torrent files, magnets, storage, piece checking | |
+| 1 | Torrent files, magnets, storage, piece checking | Done |
 | 2 | Downloading, private torrent rules, no tracker requests to local addresses | |
 | 3 | Seeding, limits, crash recovery | |
 | 4 | Daemon, JSON API, CLI, launchd | |
@@ -40,4 +40,13 @@ blood check
 blood lint
 blood test
 mkdir -p build && blood build torrentd.main -o build/torrentd
+build/torrentd info FILE.torrent
+build/torrentd verify FILE.torrent FOLDER
 ```
+
+| Package | Holds |
+|---|---|
+| `pkg/bencode` | Bencode parser and writers |
+| `pkg/metainfo` | Torrent files and magnet links |
+| `pkg/storage` | Pieces mapped to files, safe paths, piece checking |
+| `app` | The daemon and command line |

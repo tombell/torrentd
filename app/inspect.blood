@@ -1,0 +1,51 @@
+/// The commands that look at a torrent without downloading it.
+namespace torrentd
+
+/// `s` with control characters replaced, so a torrent's names can't drive the terminal.
+pub fn printable(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c < 32 || (c >= 127 && c < 160) { out.push("?") } else { std.text.push_char(mut out, c) }
+    }
+    out
+}
+
+priv fn load(path: str) -> metainfo.Torrent needs { std.sys.Fs } fails { std.sys.IoError, metainfo.Refused } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, metainfo.MAX_TORRENT_LEN)?
+    metainfo.parse(std.bytes.Bytes.into_vec(move bytes))?
+}
+
+/// A tracker without its path, which on private trackers holds the user's passkey.
+pub fn tracker_host(url: str) -> str {
+    let after = (url.split_once("://") ?? { return "?" }).after
+    let authority = after.split("/")[0].split("?")[0].clone()
+    let parts = authority.split("@")
+    printable(parts[parts.len() - 1])
+}
+
+pub fn describe(source: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, metainfo.Refused } {
+    let out = ""
+    if source.starts_with("magnet:") {
+        let m = metainfo.parse_magnet(source)?
+        out.push("name:     ${printable(m.name ?? "unknown")}\nhash:     ${std.enc.hex_str(m.info_hash)}\n")
+        for url in m.trackers { out.push("tracker:  ${tracker_host(url)}\n") }
+        return out
+    }
+    let t = load(source)?
+    out.push("name:     ${printable(t.name)}\nhash:     ${std.enc.hex_str(t.info_hash)}\nsize:     ${t.total} bytes\npieces:   ${t.pieces()} of ${t.piece_len} bytes\nprivate:  ${if t.private { "yes" } else { "no" }}\n")
+    for tier in t.trackers {
+        for url in tier { out.push("tracker:  ${tracker_host(url)}\n") }
+    }
+    for f in t.files {
+        if !f.pad { out.push("file:     ${f.len}  ${printable(f.path)}\n") }
+    }
+    out
+}
+
+/// Prints how much of the torrent `folder` holds. Answers 0 when it's all there, else 1.
+pub fn verify(torrent: str, folder: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, metainfo.Refused, storage.Unsafe } {
+    let t = load(torrent)?
+    let held = storage.check(folder, t)?
+    std.sys.Stdio.write_out(std.bytes.of_str("${held.count()} of ${t.pieces()} pieces are good\n"))?
+    if held.is_full() { 0 } else { 1 }
+}
