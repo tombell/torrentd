@@ -14,6 +14,9 @@ pub struct Bad { pub why: str }
 pub struct Handshake {
     pub info_hash: [u8; 20]
     pub peer_id: [u8; 20]
+    /// Whether the client knows the extension protocol (BEP 10), and runs a DHT node (BEP 5).
+    pub extended: bool = false
+    pub dht: bool = false
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -36,13 +39,17 @@ pub enum Message {
     Request { ask: Request }
     Piece { piece: u64, begin: u64, from: u64, to: u64 }
     Cancel { ask: Request }
+    /// The port of the peer's DHT node.
+    Port { port: u16 }
+    /// A message of the extension protocol. Its `id` is one we handed out, or 0 for its handshake.
+    Extended { id: u8, from: u64, to: u64 }
     /// A message from an extension torrentd doesn't use.
     Other { id: u8 }
 }
 
 pub fn push_handshake(mut out: std.bytes.Bytes, h: Handshake) {
     out.push_str(PROTOCOL)
-    for _ in 0..8 { out.push_byte(0) }
+    for i in 0..8 { out.push_byte(if i == 5 && h.extended { 0x10 } else if i == 7 && h.dht { 1 } else { 0 }) }
     out.push_bytes(h.info_hash)
     out.push_bytes(h.peer_id)
 }
@@ -54,7 +61,7 @@ pub fn read_handshake(b: [u8]) -> Option<Handshake> fails { Bad } {
     let n = std.num.min(b.len(), want.len())
     if b[0..n] != want.view_of()[0..n] { fail Bad { why: "not BitTorrent" } }
     if b.len() < HANDSHAKE_LEN { return .None }
-    let h = Handshake { info_hash: [0; 20], peer_id: [0; 20] }
+    let h = Handshake { info_hash: [0; 20], peer_id: [0; 20], extended: b[25] & 0x10 != 0, dht: b[27] & 1 != 0 }
     for i in 0..20 {
         h.info_hash[i] = b[28 + i]
         h.peer_id[i] = b[48 + i]
@@ -84,6 +91,8 @@ pub fn read(b: [u8], at: u64, max_len: u64) -> Option<(Message, u64)> fails { Ba
         4 => size == 4,
         6 | 8 => size == 12,
         7 => size >= 8,
+        9 => size == 2,
+        20 => size >= 1,
         _ => true,
     }
     if !ok { fail Bad { why: "message $id has the wrong length" } }
@@ -97,6 +106,8 @@ pub fn read(b: [u8], at: u64, max_len: u64) -> Option<(Message, u64)> fails { Ba
         6 => .Request { ask: read_request(b, body) },
         7 => .Piece { piece: u32_at(b, body), begin: u32_at(b, body + 4), from: body + 8, to },
         8 => .Cancel { ask: read_request(b, body) },
+        9 => .Port { port: (b[body].to_u16() << 8) | b[body + 1].to_u16() },
+        20 => .Extended { id: b[body], from: body + 1, to },
         _ => .Other { id },
     }
     .Some((msg, to))
@@ -123,6 +134,20 @@ pub fn push_piece(mut out: std.bytes.Bytes, piece: u64, begin: u64, data: [u8]) 
     out.push_u32_be(piece.to_u32())
     out.push_u32_be(begin.to_u32())
     out.push_bytes(data)
+}
+
+pub fn push_port(mut out: std.bytes.Bytes, port: u16) {
+    out.push_u32_be(3)
+    out.push_byte(9)
+    out.push_byte((port >> 8).to_u8())
+    out.push_byte((port & 255).to_u8())
+}
+
+pub fn push_extended(mut out: std.bytes.Bytes, id: u8, payload: [u8]) {
+    out.push_u32_be((payload.len() + 2).to_u32())
+    out.push_byte(20)
+    out.push_byte(id)
+    out.push_bytes(payload)
 }
 
 pub fn push_have(mut out: std.bytes.Bytes, piece: u64) {

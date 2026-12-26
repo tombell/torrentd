@@ -79,6 +79,15 @@ priv fn scalar(b: [u8], at: u64, index: u64) -> Node fails { Bad } {
 /// Parses `bytes` as exactly one value. Dictionary keys may be out of order, as some real torrents
 /// have them; of a repeated key, lookups see the first.
 pub fn parse(move bytes: Vec<u8>) -> Doc fails { Bad } {
+    let len = bytes.len()
+    let d = parse_prefix(move bytes)?
+    if d.nodes[ROOT].end != len { fail Bad { at: d.nodes[ROOT].end, why: "bytes after the value" } }
+    d
+}
+
+/// Parses the value at the start of `bytes`, whatever follows it. [[Doc.raw]] of [[ROOT]] tells
+/// where it ends.
+pub fn parse_prefix(move bytes: Vec<u8>) -> Doc fails { Bad } {
     let nodes: Vec<Node> = []
     let open: Vec<Open> = []
     let at: u64 = 0
@@ -116,7 +125,6 @@ pub fn parse(move bytes: Vec<u8>) -> Doc fails { Bad } {
         }
         if open.is_empty() { break }
     }
-    if at != bytes.len() { fail Bad { at, why: "bytes after the value" } }
     Doc { bytes: move bytes, nodes: move nodes }
 }
 

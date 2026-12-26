@@ -34,7 +34,29 @@ pub struct Torrent {
     pub private: bool
     /// Tracker URLs by tier, most preferred first.
     pub trackers: Vec<Vec<str>>
+    /// The exact `info` value, which peers with only a magnet link ask for.
+    pub info: Vec<u8>
     priv hashes: Vec<u8>
+}
+
+/// A torrent file made of an `info` value and trackers.
+pub fn torrent_file(info: [u8], trackers: Vec<str>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(info.len() + 1024)
+    out.push_byte('d')
+    if !trackers.is_empty() {
+        bencode.push_str(mut out, std.bytes.of_str("announce-list"))
+        out.push_byte('l')
+        for url in trackers {
+            out.push_byte('l')
+            bencode.push_str(mut out, std.bytes.of_str(url))
+            out.push_byte('e')
+        }
+        out.push_byte('e')
+    }
+    out.push_str("4:info")
+    out.push_bytes(info)
+    out.push_byte('e')
+    std.bytes.Bytes.into_vec(move out)
 }
 
 pub fn Torrent.pieces(t: Torrent) -> u64 { t.hashes.len() / 20 }
@@ -174,6 +196,7 @@ pub fn parse(move bytes: Vec<u8>) -> Torrent fails { Refused } {
     let private = if d.get(info, "private") is .Some(id) { d.int(id) == .Some(1) } else { false }
     Torrent {
         info_hash: std.crypto.sha1(d.raw(info)),
+        info: d.raw(info).to_vec(),
         name, piece_len, total, files, private,
         trackers: tracker_tiers(d),
         hashes,

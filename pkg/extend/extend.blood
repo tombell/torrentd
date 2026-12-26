@@ -1,0 +1,141 @@
+/// The payloads of extension messages (BEP 10): fetching a torrent's `info` from peers (BEP 9), and
+/// exchanging peers (BEP 11).
+namespace extend
+
+/// The ids we hand out, which peers use when they send to us.
+pub const METADATA: u8 = 1
+pub const PEERS: u8 = 2
+/// The part size BEP 9 sets.
+pub const PART: u64 = 16384
+/// Peers taken from one message.
+const MAX_PEERS: u64 = 100
+
+/// What a peer's extension handshake says. An id of 0 means it lacks that extension.
+@derive(Copy, std.Eq, std.Show)
+pub struct Hello {
+    pub metadata: u8 = 0
+    pub peers: u8 = 0
+    /// How long the `info` value is, or 0 when the peer doesn't have it.
+    pub info_len: u64 = 0
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Part {
+    Ask { part: u64 }
+    /// `from` is where the data starts in the payload.
+    Data { part: u64, from: u64 }
+    Reject { part: u64 }
+}
+
+/// Our handshake. `exchange` is off for private torrents, whose peers must come from trackers only.
+pub fn hello(info_len: u64, exchange: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("d1:md11:ut_metadatai${METADATA}e")
+    if exchange { out.push_str("6:ut_pexi${PEERS}e") }
+    out.push_str("e")
+    if info_len > 0 { out.push_str("13:metadata_sizei${info_len}e") }
+    out.push_str("1:v14:torrentd 0.0.1e")
+    out
+}
+
+priv fn small_id(d: bencode.Doc, m: u64, name: str) -> u8 {
+    let n = d.int(d.get(m, name) ?? { return 0 }) ?? 0
+    if n > 0 && n < 256 { n.to_u8() } else { 0 }
+}
+
+/// Reads a peer's handshake, or answers `None` when it isn't one.
+pub fn read_hello(b: [u8]) -> Option<Hello> {
+    let d = bencode.parse(b.to_vec()) ?? { return .None }
+    if d.kind(bencode.ROOT) != .Dict { return .None }
+    let h = Hello {}
+    if d.get(bencode.ROOT, "m") is .Some(m) {
+        h.metadata = small_id(d, m, "ut_metadata")
+        h.peers = small_id(d, m, "ut_pex")
+    }
+    if d.get(bencode.ROOT, "metadata_size") is .Some(id) && d.int(id) is .Some(n) && n > 0 { h.info_len = n.to_u64() }
+    .Some(h)
+}
+
+pub fn ask(part: u64) -> Vec<u8> { std.bytes.of_str("d8:msg_typei0e5:piecei${part}ee") }
+pub fn reject(part: u64) -> Vec<u8> { std.bytes.of_str("d8:msg_typei2e5:piecei${part}ee") }
+
+/// Part `part` of `info`, or `None` when there's no such part.
+pub fn data(info: [u8], part: u64) -> Option<std.bytes.Bytes> {
+    if part >= (info.len() + PART - 1) / PART { return .None }
+    let out = std.bytes.Bytes.new()
+    out.push_str("d8:msg_typei1e5:piecei${part}e10:total_sizei${info.len()}ee")
+    out.push_bytes(info[part * PART..std.num.min((part + 1) * PART, info.len())])
+    .Some(out)
+}
+
+pub fn read_part(b: [u8]) -> Option<Part> {
+    let d = bencode.parse_prefix(b.to_vec()) ?? { return .None }
+    if d.kind(bencode.ROOT) != .Dict { return .None }
+    let kind = d.int(d.get(bencode.ROOT, "msg_type") ?? { return .None }) ?? { return .None }
+    let part = d.int(d.get(bencode.ROOT, "piece") ?? { return .None }) ?? { return .None }
+    if part < 0 { return .None }
+    match kind {
+        0 => .Some(.Ask { part: part.to_u64() }),
+        1 => .Some(.Data { part: part.to_u64(), from: d.raw(bencode.ROOT).len() }),
+        2 => .Some(.Reject { part: part.to_u64() }),
+        _ => .None,
+    }
+}
+
+/// Tells a peer about others.
+pub fn peers(added: Vec<std.sys.SocketAddr>) -> std.bytes.Bytes {
+    let v4 = std.bytes.Bytes.new()
+    let v6 = std.bytes.Bytes.new()
+    for a in added {
+        match a.ip() {
+            .V4(ip) => push_addr(mut v4, ip.octets(), a.port()),
+            .V6(ip) => push_addr(mut v6, ip.octets(), a.port()),
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("d5:added")
+    bencode.push_str(mut out, v4)
+    // One byte of flags for each. None are set.
+    out.push_str("7:added.f")
+    bencode.push_str(mut out, std.bytes.Bytes.zeroed(v4.len() / 6))
+    out.push_str("6:added6")
+    bencode.push_str(mut out, v6)
+    out.push_str("8:added6.f")
+    bencode.push_str(mut out, std.bytes.Bytes.zeroed(v6.len() / 18))
+    out.push_str("7:dropped0:e")
+    out
+}
+
+priv fn push_addr(mut out: std.bytes.Bytes, ip: [u8], port: u16) {
+    out.push_bytes(ip)
+    out.push_byte((port >> 8).to_u8())
+    out.push_byte((port & 255).to_u8())
+}
+
+/// The peers in a peer exchange message.
+pub fn read_peers(b: [u8]) -> Vec<std.sys.SocketAddr> {
+    let out: Vec<std.sys.SocketAddr> = []
+    let d = bencode.parse(b.to_vec()) ?? { return out }
+    if d.kind(bencode.ROOT) != .Dict { return out }
+    if d.get(bencode.ROOT, "added") is .Some(id) { read_addrs(mut out, d.str(id) ?? [], 4, MAX_PEERS) }
+    if d.get(bencode.ROOT, "added6") is .Some(id) { read_addrs(mut out, d.str(id) ?? [], 16, MAX_PEERS) }
+    out
+}
+
+/// Appends addresses packed as an IP of `ip_len` bytes and a port each, up to `most` in `out`.
+pub fn read_addrs(mut out: Vec<std.sys.SocketAddr>, b: [u8], ip_len: u64, most: u64) {
+    let each = ip_len + 2
+    for i in 0..b.len() / each {
+        if out.len() >= most { return }
+        let at = i * each
+        let port = (b[at + ip_len].to_u16() << 8) | b[at + ip_len + 1].to_u16()
+        if port == 0 { continue }
+        if ip_len == 4 {
+            out.push(std.sys.SocketAddr.from_ip(.V4(std.sys.Ipv4Addr.from_octets([b[at], b[at + 1], b[at + 2], b[at + 3]])), port))
+        } else {
+            let raw: [u8; 16] = [0; 16]
+            for j in 0..16 { raw[j] = b[at + j] }
+            out.push(std.sys.SocketAddr.from_ip(.V6(std.sys.Ipv6Addr.from_octets(raw)), port))
+        }
+    }
+}

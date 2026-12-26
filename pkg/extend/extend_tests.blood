@@ -1,0 +1,32 @@
+namespace extend
+
+fn addr(d: u8, port: u16) -> std.sys.SocketAddr { std.sys.SocketAddr.from_ip(.V4(std.sys.Ipv4Addr.from_octets([10, 0, 0, d])), port) }
+
+test "a private torrent's handshake never offers peer exchange" {
+    assert read_hello(hello(70000, true)) == .Some(Hello { metadata: METADATA, peers: PEERS, info_len: 70000 })
+    assert read_hello(hello(0, false)) == .Some(Hello { metadata: METADATA })
+}
+
+test "info goes over in parts, and the last one is short" {
+    let info: Vec<u8> = [(i % 251).to_u8() for i in 0..40000]
+    let got: Vec<u8> = []
+    for i in 0..3 {
+        let .Some(m) = data(info, i) else { assert false; return }
+        let .Some(.Data { part, from }) = read_part(m) else { assert false; return }
+        assert part == i
+        for c in m.view_of()[from..m.len()] { got.push(c) }
+    }
+    assert got == info
+    assert data(info, 3) is .None
+    assert read_part(ask(7)) == .Some(.Ask { part: 7 })
+    assert read_part(reject(7)) == .Some(.Reject { part: 7 })
+    assert read_part(std.bytes.of_str("d8:msg_typei0e5:piecei-1ee")) is .None
+}
+
+test "peers survive the trip, and a message can't bring too many" {
+    let six = std.sys.SocketAddr.from_ip(.V6(std.sys.Ipv6Addr.parse("2001:db8::1")?), 9)
+    assert read_peers(peers([addr(1, 80), six, addr(2, 6881)])) == [addr(1, 80), addr(2, 6881), six]
+    let many: Vec<std.sys.SocketAddr> = [addr(1, (i + 1).to_u16()) for i in 0..500]
+    assert read_peers(peers(many)).len() == MAX_PEERS
+    assert read_peers(std.bytes.of_str("d5:added5:abcdee")) == []
+}
