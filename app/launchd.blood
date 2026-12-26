@@ -30,6 +30,8 @@ fn plist_text(program: str, home: str, log: str) -> str {
       <dict><key>TORRENTD_HOME</key><string>${xml(home)}</string></dict>
       <key>StandardErrorPath</key><string>${xml(log)}</string>
       <key>Umask</key><integer>63</integer>
+      <key>SoftResourceLimits</key>
+      <dict><key>NumberOfFiles</key><integer>4096</integer></dict>
       <key>ProcessType</key><string>Standard</string>
     </dict>
     </plist>

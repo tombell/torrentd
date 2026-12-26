@@ -1190,6 +1190,46 @@ priv fn save_now(mut e: Engine, hub: Hub, t: u64) {
     })
 }
 
+/// Dials more peers. Most known addresses are dead and each holds a place until it times out, so
+/// torrents that still need data get equal shares first. What's left goes to whoever has more to dial,
+/// but some of it stays free for a torrent that has nobody.
+priv fn dial_more(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let count = e.torrents.len()
+    if count == 0 { return }
+    // The rest is for peers that dial us, or a flood of dead addresses would shut them out.
+    let most = e.max_conns - e.max_conns / 4
+    let needy: Vec<bool> = [is_active(e, t) && e.torrents[t].state != .Done for t in 0..count]
+    let sharing: u64 = 0
+    for n in needy { if n { sharing += 1 } }
+    let share = std.num.min(std.num.max(most / std.num.max(sharing, 1), 1), MAX_PEERS)
+    let used = used_conns(e)
+    let first = pick_below(count)
+    for n in 0..count {
+        let t = (first + n) % count
+        if needy[t] { dial_for(mut e, t, share, most, mut used, now) }
+    }
+    for n in 0..count {
+        let t = (first + n) % count
+        if is_active(e, t) { dial_for(mut e, t, MAX_PEERS, most - most / 4, mut used, now) }
+    }
+}
+
+/// Dials addresses of torrent `t` until it has `upto` connections, or there are `most` in all.
+priv fn dial_for(mut e: Engine, t: u64, upto: u64, most: u64, mut used: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let open: u64 = 0
+    for k in e.torrents[t].known { if k.connected { open += 1 } }
+    for k in 0..e.torrents[t].known.len() {
+        if open >= upto || used >= most { return }
+        let known = e.torrents[t].known[k]
+        let useless = known.seed && e.torrents[t].state == .Done
+        if !known.connected && !known.banned && !useless && now >= known.next_at {
+            dial(mut e, t, k, now)
+            open += 1
+            used += 1
+        }
+    }
+}
+
 /// Everything that depends on time rather than on a socket.
 priv fn on_tick(mut e: Engine, hub: Hub, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     e.down.top_up(now - e.ticked_at)
@@ -1224,9 +1264,6 @@ priv fn on_tick(mut e: Engine, hub: Hub, now: u64) needs { std.sys.Net, std.sys.
         }
     }
     tick_dht(mut e, hub, now)
-    let used = used_conns(e)
-    // The rest is for peers that dial us, or a flood of dead addresses would shut them out.
-    let most_dialled = e.max_conns - e.max_conns / 4
     for t in 0..e.torrents.len() {
         let tor = e.torrents[t]
         let due = !tor.asking && !tor.urls.is_empty() && now >= tor.ask_at
@@ -1268,19 +1305,8 @@ priv fn on_tick(mut e: Engine, hub: Hub, now: u64) needs { std.sys.Net, std.sys.
         }
         if !active { continue }
         fetch_info(mut e, t, now)
-        let open: u64 = 0
-        for k in e.torrents[t].known { if k.connected { open += 1 } }
-        for k in 0..e.torrents[t].known.len() {
-            if open >= MAX_PEERS || used >= most_dialled { break }
-            let known = e.torrents[t].known[k]
-            let useless = known.seed && e.torrents[t].state == .Done
-            if !known.connected && !known.banned && !useless && now >= known.next_at {
-                dial(mut e, t, k, now)
-                open += 1
-                used += 1
-            }
-        }
     }
+    dial_more(mut e, now)
     let span = now - e.rated_at
     if span >= 2 * SECOND {
         for t in mut e.torrents {
