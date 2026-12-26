@@ -184,3 +184,13 @@ test "any packet is survived" (_seed: u64, mut t: std.Tape) {
     }
     for p in out { assert (try bencode.parse(p.data.view_of().to_vec())) is .Ok(_) }
 }
+
+test "searches that all go unanswered all end" {
+    let n = network(3)
+    n.dead = [0, 1]
+    let out: Vec<Packet> = []
+    for i in 0..5 { assert n.nodes[2].search(id_for(100 + i), .None, n.now, mut out) }
+    assert out.len() == 10
+    n.run(120, 2, out)
+    assert n.nodes[2].searches.is_empty()
+}

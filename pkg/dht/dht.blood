@@ -166,10 +166,10 @@ priv fn failed(mut d: Dht, id: [u8; 20]) {
     }
 }
 
-/// The nodes nearest to `to`.
-priv fn nearest(d: Dht, to: [u8; 20], most: u64) -> Vec<Node> {
+/// The nodes nearest to `to`, without those that failed to answer more than `fails` times in a row.
+priv fn nearest(d: Dht, to: [u8; 20], most: u64, fails: u64) -> Vec<Node> {
     let all: Vec<Node> = []
-    for b in d.buckets { for n in b { if n.fails == 0 { all.push(n) } } }
+    for b in d.buckets { for n in b { if n.fails <= fails { all.push(n) } } }
     all.sort_by { a, b => if nearer(a.id, b.id, to) { .Less } else if a.id == b.id { .Equal } else { .Greater } }
     all.truncate(most)
     all
@@ -230,7 +230,7 @@ priv fn push_compact(mut b: std.bytes.Bytes, a: std.sys.SocketAddr) {
 /// `nodes` of an answer: the nodes nearest to `to`, 26 bytes each.
 priv fn nodes_field(d: Dht, to: [u8; 20]) -> std.bytes.Bytes {
     let list = std.bytes.Bytes.new()
-    for n in nearest(d, to, BUCKET) {
+    for n in nearest(d, to, BUCKET, 0) {
         list.push_bytes(n.id)
         push_compact(mut list, n.addr)
     }
@@ -393,7 +393,7 @@ pub fn Dht.search(mut d: Dht, hash: [u8; 20], announce: Option<u16>, now: u64, m
     if d.searches.len() >= MAX_SEARCHES || d.len() == 0 { return false }
     for s in d.searches { if s.hash == hash { return false } }
     let s = Search { hash, announce }
-    for n in nearest(d, hash, 2 * BUCKET) { s.near.push(Candidate { id: n.id, addr: n.addr }) }
+    for n in nearest(d, hash, 2 * BUCKET, 2) { s.near.push(Candidate { id: n.id, addr: n.addr }) }
     d.searches.push(move s)
     step(mut d, d.searches.len() - 1, now, mut out)
     true
@@ -456,7 +456,11 @@ pub fn Dht.tick(mut d: Dht, now: u64, mut out: Vec<Packet>) {
         d.pending = [p for p in d.pending if now - p.at <= ANSWER_NS]
         for p in late { if p.id is .Some(id) { failed(mut d, id) } }
         // Backwards, as a search that ends leaves the list.
-        for n in 0..d.searches.len() { step(mut d, d.searches.len() - 1 - n, now, mut out) }
+        let i = d.searches.len()
+        while i > 0 {
+            i -= 1
+            step(mut d, i, now, mut out)
+        }
     }
     if now - d.secret_at >= SECRET_NS {
         d.secret += 1
@@ -470,13 +474,13 @@ pub fn Dht.tick(mut d: Dht, now: u64, mut out: Vec<Packet>) {
     }
     if now < d.refresh_at || d.len() == 0 { return }
     d.refresh_at = now + if d.len() < 4 * BUCKET { 15 * SECOND } else { MINUTE }
-    // Quiet nodes are asked whether they're still there, and a random part of the space is explored.
+    // Packets get lost, so a node that missed one is asked again. Quiet nodes are asked whether they're still there, and a random part of the space is explored.
     for b in d.buckets.clone() {
-        for n in b { if now - n.seen_at > FRESH_NS / 2 { query(mut d, n.addr, .Some(n.id), .Ping, "ping", [], now, mut out) } }
+        for n in b { if n.fails > 0 || now - n.seen_at > FRESH_NS / 2 { query(mut d, n.addr, .Some(n.id), .Ping, "ping", [], now, mut out) } }
     }
     let to = d.id
     let flip = d.rng.below(24)
     for i in 0..20 { if i > flip / 8 { to[i] = d.rng.below(256).to_u8() } }
     to[flip / 8] ^= 128u8 >> (flip % 8).to_u8()
-    for n in nearest(d, to, 2) { query(mut d, n.addr, .Some(n.id), .Refresh, "find_node", target_arg("target", to), now, mut out) }
+    for n in nearest(d, to, 2, 2) { query(mut d, n.addr, .Some(n.id), .Refresh, "find_node", target_arg("target", to), now, mut out) }
 }
