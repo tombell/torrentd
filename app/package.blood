@@ -3,6 +3,9 @@ Package {
     version: "0.0.1"
     entry: "torrentd.main"
     deps: [
+        Dep { name: "bencode" }
+        Dep { name: "dht" }
+        Dep { name: "extend" }
         Dep { name: "metainfo" }
         Dep { name: "native", allow_ffi: true }
         Dep { name: "storage" }

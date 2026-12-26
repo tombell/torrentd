@@ -2,18 +2,19 @@
 
 A BitTorrent daemon with a web UI, written in [Blood](https://github.com/anomalyco/blood). It runs in the background on macOS.
 
-> Early work: the daemon and command line are usable. Magnet links aren't there yet. See [Phases](#phases).
+> Early work: usable, but not yet proven over a long run. See [Phases](#phases).
 
 ## Use
 
 ```sh
 torrentd password                     # for the web UI
 torrentd install                      # run at login, under launchd
-torrentd add FILE.torrent [FOLDER]
+torrentd add FILE.torrent [FOLDER]    # or a magnet link, in quotes
 torrentd list
 torrentd pause NAME                   # also start, recheck, and remove [--delete-data]
 torrentd settings                     # show them all
 torrentd settings max_up 5000         # KiB a second
+torrentd settings dht off             # on by default, for public torrents only
 ```
 
 `torrentd` alone lists every command. To open the web UI to other machines on a Tailscale network, set `web_address` to this machine's Tailscale address and `hosts` to its Tailscale name, then restart.
@@ -32,6 +33,9 @@ Choices worth knowing:
 
 - HTTP trackers go through `/usr/bin/curl`, because Blood's TLS is 1.3 only and unaudited, and many trackers only speak 1.2. The URL is passed over stdin, so passkeys never show in the process list.
 - Private torrents are refused unless their tracker is allowed by name, and then only allowed trackers are used. torrentd never pretends to be another client.
+- Private torrents never use the DHT or peer exchange, and their details aren't given to peers who only have a link. A magnet link can't say that its torrent is private, so one is refused when a tracker in it carries what looks like a personal key and isn't allowed by name. With an allowed tracker, the torrent is treated as private from the start.
+- A link that gives no such hint is looked up in the DHT before anyone can know it's private. Once the details show that it is, it's refused and leaves the DHT. For private trackers, prefer the torrent file.
+- Up to four peers at a time send a magnet link's details, each all of them, so a wrong copy names its sender.
 - Trackers and peers on private networks are refused, so a torrent file can't make torrentd call services on your network. Each tracker name is resolved once, checked, and connected to at that exact address.
 - When a piece fails its check, the bad copy is kept until a good one arrives. Comparing them shows which peer sent bad blocks, so honest peers are never banned with it.
 - A plain struct shared between threads must not be marked `linear`: that stops it being `Shareable`. Its linear fields already make it impossible to drop.
@@ -50,7 +54,7 @@ Choices worth knowing:
 | 3 | Seeding, limits, crash recovery | Done |
 | 4 | Daemon, JSON API, CLI, launchd | Done, except the reboot test |
 | 5 | Web UI | Done |
-| 6 | Magnets, DHT, peer exchange | |
+| 6 | Magnets, DHT (IPv4), peer exchange | Done |
 | 7 | Hardening: a week with 50 torrents | |
 
 Later: Linux, uTP, port mapping, local discovery, protocol encryption, BitTorrent v2.
@@ -63,7 +67,7 @@ blood lint
 blood test
 sh scripts/embed.sh                                  # after changing ui/
 mkdir -p build && blood build torrentd.main -o build/torrentd
-build/torrentd download FILE.torrent FOLDER          # one torrent, without the daemon; --seed keeps uploading
+build/torrentd download FILE.torrent FOLDER          # or a magnet link: one torrent, without the daemon; --seed keeps uploading
 build/torrentd info FILE.torrent
 build/torrentd verify FILE.torrent FOLDER
 ```
@@ -76,6 +80,8 @@ build/torrentd verify FILE.torrent FOLDER
 | `pkg/wire` | Peer protocol messages |
 | `pkg/tracker` | HTTP and UDP tracker messages |
 | `pkg/swarm` | Which blocks to ask which peer for, and who may download from us |
+| `pkg/extend` | Extension messages: a torrent's details, and peer exchange |
+| `pkg/dht` | A DHT node, without the sockets |
 | `pkg/native` | C calls |
 | `ui` | The web UI, in plain HTML, CSS and JavaScript |
 | `app` | The daemon and command line |

@@ -28,7 +28,7 @@ pub fn curl_quote(s: str) -> Option<str> {
 }
 
 /// The addresses of `host` that the policy allows.
-priv fn resolve(policy: Policy, host: str) -> Vec<std.sys.IpAddr> needs { std.sys.Dns } fails { tracker.Failed } {
+pub fn resolve(policy: Policy, host: str) -> Vec<std.sys.IpAddr> needs { std.sys.Dns } fails { tracker.Failed } {
     let bare = host.replace("[", "").replace("]", "")
     let found = std.sys.Dns.resolve(bare) ?? { fail tracker.Failed { why: "can't find $host" } }
     let ips: Vec<std.sys.IpAddr> = []
@@ -110,12 +110,19 @@ priv fn announce_udp(hub: Hub, url: str, ask: tracker.Announce) -> tracker.Reply
 /// Runs announces until their channel closes.
 pub fn work_trackers(hub: Hub) needs { std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } {
     while (try hub.trackers.recv()) is .Ok(job) {
+        let (id, url, ask) = match job {
+            .Announce { id, url, ask } => (id, url, ask),
+            .FindNodes { hosts } => {
+                hub.report(.NodesFound { nodes: find_nodes(hub.policy, hosts) })
+                continue
+            },
+        }
         let reply: Result<tracker.Reply, str> = try {
-            .Ok(if job.url.starts_with("udp://") { announce_udp(hub, job.url, job.ask)? } else { announce_http(hub.policy, job.url, job.ask)? })
+            .Ok(if url.starts_with("udp://") { announce_udp(hub, url, ask)? } else { announce_http(hub.policy, url, ask)? })
         } catch {
             tracker.Failed { why } => .Err(why),
             std.sys.IoError { kind, .. } => .Err("$kind"),
         }
-        hub.report(.Announced { id: job.id, event: job.ask.event, reply })
+        hub.report(.Announced { id, event: ask.event, reply })
     }
 }

@@ -52,6 +52,22 @@ priv fn save(hub: Hub, id: u64, c: Content, held: storage.Bitfield, uploaded: u6
     .Saved { id }
 }
 
+/// Makes a torrent of the `info` value a peer sent, if it's the one that the magnet link names.
+priv fn adopt(hub: Hub, id: u64, slot: u64, gen: u32, info: [u8], w: Wanted) -> Done needs { std.sys.Fs } {
+    if std.crypto.sha1(info) != w.hash { return .Unfit { id, slot, gen } }
+    let bytes = metainfo.torrent_file(info, w.trackers)
+    try {
+        let torrent = metainfo.parse(bytes.clone())?
+        if w.keep { replace_magnet(hub.home, std.enc.hex_str(w.hash), bytes)? }
+        // With none allowed, the engine refuses it.
+        let urls = if torrent.private { w.allowed.clone() } else { w.trackers.clone() }
+        .Adopted { id, content: Content { root: w.folder.clone(), torrent }, urls }
+    } catch {
+        metainfo.Refused { why } => .DiskFailed { id, why },
+        std.sys.IoError { path, kind } => failed(id, std.sys.IoError { path, kind }),
+    }
+}
+
 /// Runs disk jobs until their channel closes.
 pub fn work_disk(hub: Hub) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     while (try hub.disk.recv()) is .Ok(job) {
@@ -79,6 +95,12 @@ pub fn work_disk(hub: Hub) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } 
                     if delete { storage.remove(c.root, c.torrent) }
                 }
                 Done.Forgotten { id }
+            },
+            .Adopt { id, slot, gen, info, wanted } => adopt(hub, id, slot, gen, info, wanted),
+            .SaveNodes { nodes } => {
+                // Losing them only means asking around again.
+                save_nodes(hub.home, hub.dht.id, nodes) ?? ()
+                continue
             },
         }
         hub.report(move done)

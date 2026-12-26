@@ -57,7 +57,7 @@ main { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1
 .bar i { display: block; height: 100%; background: var(--tone); }
 .numbers { font: .8rem var(--mono); color: var(--soft); }
 .downloading { --tone: var(--down); } .seeding, .done { --tone: var(--seed); }
-.checking, .paused, .removing { --tone: var(--wait); } .failed { --tone: var(--bad); }
+.fetching, .checking, .paused, .removing { --tone: var(--wait); } .failed { --tone: var(--bad); }
 #empty { padding: 3rem 1.25rem; color: var(--soft); max-width: 34rem; }
 
 #back { display: none; }
@@ -91,8 +91,9 @@ body.dropping::after { content: "Drop to add"; position: fixed; inset: .75rem; d
 @media (max-width: 52rem) {
   header { flex-wrap: wrap; gap: .5rem .75rem; padding: .7rem 1rem; }
   nav { margin-left: auto; }
-  #rates { order: 3; width: 100%; margin: 0; justify-content: flex-start; }
-  #rates dd { text-align: left; }
+  #rates { order: 3; width: 100%; margin: 0; justify-content: space-between; gap: .25rem .75rem; }
+  #rates div { gap: .35rem; }
+  #rates dd { text-align: left; font-size: .8rem; min-width: 8ch; }
   main { grid-template-columns: minmax(0, 1fr); }
   #tools, #rows button { padding-left: 1rem; padding-right: 1rem; }
   #detail { display: none; border: 0; padding: 1rem 1rem 2.5rem; }

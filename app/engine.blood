@@ -6,6 +6,7 @@ namespace torrentd
 const WAKE: std.sys.Token = std.sys.Token { raw: std.u64.MAX }
 const LISTEN: u64 = std.u64.MAX - 1
 const LISTEN6: u64 = std.u64.MAX - 2
+const DHT: u64 = std.u64.MAX - 3
 const SECOND: u64 = 1_000_000_000
 /// How often timers are looked at.
 const TICK_NS: u64 = 250_000_000
@@ -34,6 +35,22 @@ const READ_AHEAD: u64 = 524_288
 const MAX_ASK_LEN: u64 = 131_072
 /// Unsent bytes that mark a peer as not reading at all.
 const MAX_OUTBOX: u64 = 4_194_304
+/// Peers that send us what a magnet link names at a time, the parts asked ahead of each, and how
+/// long one may take over a part, or have nothing to send.
+const FETCHERS: u64 = 4
+const PARTS_AHEAD: u64 = 4
+const PART_NS: u64 = 20 * SECOND
+const NO_INFO_NS: u64 = 90 * SECOND
+/// How often a peer hears about others, how often we listen to it, and how many we name at a time.
+const TELL_NS: u64 = 60 * SECOND
+const HEAR_NS: u64 = 30 * SECOND
+const MAX_TOLD: u64 = 50
+/// How often a torrent's peers are looked up in the DHT, and how often while it has none.
+const SEARCH_NS: u64 = 900 * SECOND
+const EAGER_SEARCH_NS: u64 = 120 * SECOND
+/// Datagrams read in one turn.
+const MAX_DATAGRAMS: u64 = 200
+const SAVE_NODES_NS: u64 = 600 * SECOND
 const SAVE_NS: u64 = 60 * SECOND
 /// Cells in the picture of a torrent's pieces.
 const MAP_CELLS: u64 = 360
@@ -93,10 +110,26 @@ priv struct Conn {
     received: u64 = 0
     heard_at: u64 = 0
     sent_at: u64 = 0
+    /// What the peer's extension handshake said.
+    hello: extend.Hello = extend.Hello {}
+    /// What a magnet link names, as far as this peer sent it. It's `info_len` long, or 0 while the
+    /// peer isn't asked.
+    info: Vec<u8> = []
+    info_len: u64 = 0
+    info_asked: u64 = 0
+    info_at: u64 = 0
+    /// Whether the peer got such a value from us. It hangs up when it has all of it, to start over.
+    informed: bool = false
+    /// Addresses the peer heard from us, when it may hear more, and when we listen to it again.
+    told: Vec<std.sys.SocketAddr> = []
+    tell_at: u64 = 0
+    hear_at: u64 = 0
 }
 
 priv struct Known {
     addr: std.sys.SocketAddr
+    /// Named by a tracker, not by the DHT or another peer.
+    vouched: bool = false
     connected: bool = false
     banned: bool = false
     /// Has everything, so there's no point dialling it once we do too.
@@ -106,11 +139,21 @@ priv struct Known {
 }
 
 @derive(Copy, std.Eq)
-priv enum State { Checking, Downloading, Done, Failed }
+priv enum State { Fetching, Checking, Downloading, Done, Failed }
 
 priv struct Torrent {
-    /// `None` once removed. A removed torrent keeps its place, as late results still name it.
+    /// `None` while only a magnet link is known, and once removed.
     content: Option<Shared<Content>>
+    /// A removed torrent keeps its place, as late results still name it.
+    gone: bool = false
+    /// The magnet link it came from, and whether a worker is checking what a peer sent for it.
+    wanted: Option<Wanted> = .None
+    adopting: bool = false
+    /// Whether peers may come from the DHT and from other peers. Never for a private torrent.
+    open: bool
+    /// How long its `info` value is, if others may have it.
+    info_len: u64 = 0
+    search_at: u64 = 0
     name: str
     info_hash: [u8; 20]
     pieces: u64
@@ -166,6 +209,12 @@ priv struct Engine {
     /// Whether finished torrents stay and upload.
     seeding: bool
     max_conns: u64
+    /// Our node of the DHT, and its socket. Unused unless `dht_on`.
+    node: dht.Dht
+    udp: i32 = -1
+    dht_on: bool
+    join_at: u64 = 0
+    save_nodes_at: u64 = 0
     down: Bucket
     up: Bucket
     banned: Vec<std.sys.IpAddr> = []
@@ -181,7 +230,8 @@ priv struct Engine {
 }
 
 priv fn Engine.release(move e: Engine) needs { std.sys.Net, std.sys.Poll } {
-    let Engine { poll, conns, torrents, .. } = move e
+    let Engine { poll, conns, torrents, udp, .. } = move e
+    if udp >= 0 { close_raw(udp) }
     for c in conns { if c.phase != .Free { close_raw(c.fd) } }
     std.sys.Poll.close(mut poll) ?? ()
     torrents.drain_with { move t =>
@@ -193,7 +243,7 @@ priv fn Engine.release(move e: Engine) needs { std.sys.Net, std.sys.Poll } {
 /// Whether a torrent may talk to peers.
 priv fn is_active(e: Engine, t: u64) -> bool {
     let tor = e.torrents[t]
-    !tor.paused && tor.removing is .None && (tor.state == .Downloading || (tor.state == .Done && e.seeding))
+    !tor.paused && tor.removing is .None && (tor.state == .Downloading || tor.state == .Fetching || (tor.state == .Done && e.seeding))
 }
 
 /// Another handle to a torrent's content, for a disk job. Counts the job.
@@ -225,9 +275,10 @@ priv fn drop_conn(mut e: Engine, slot: u64, failed: bool, now: u64) needs { std.
     }
     if e.conns[slot].known is .Some(k) {
         e.torrents[t].known[k].connected = false
-        if failed { e.torrents[t].known[k].fails += 1 }
+        let informed = e.conns[slot].informed
+        if failed && !informed { e.torrents[t].known[k].fails += 1 }
         let fails = std.num.min(e.torrents[t].known[k].fails, 6)
-        e.torrents[t].known[k].next_at = now + (30 * SECOND << fails)
+        e.torrents[t].known[k].next_at = now + if informed { 5 * SECOND } else { 30 * SECOND << fails }
     }
     e.conns[slot] = Conn { gen: e.conns[slot].gen % std.u32.MAX + 1 }
 }
@@ -400,10 +451,205 @@ priv fn on_ask(mut e: Engine, slot: u64, ask: wire.Request) -> bool {
     true
 }
 
+priv fn peer_ip(e: Engine, slot: u64) -> Option<std.sys.IpAddr> {
+    if e.conns[slot].known is .Some(k) { .Some(e.torrents[e.conns[slot].torrent].known[k].addr.ip()) } else { e.conns[slot].ip }
+}
+
+/// Remembers a peer's address. Those that no tracker vouched for only fill half of the places.
+priv fn learn(mut e: Engine, hub: Hub, t: u64, addr: std.sys.SocketAddr, vouched: bool) {
+    if !hub.policy.may_reach(addr.ip()) || (!vouched && !e.torrents[t].open) { return }
+    let others: u64 = 0
+    for k in 0..e.torrents[t].known.len() {
+        if e.torrents[t].known[k].addr == addr {
+            if vouched { e.torrents[t].known[k].vouched = true }
+            return
+        }
+        if !e.torrents[t].known[k].vouched { others += 1 }
+    }
+    if e.torrents[t].known.len() < MAX_KNOWN && (vouched || others < MAX_KNOWN / 2) { e.torrents[t].known.push(Known { addr, vouched }) }
+}
+
+/// Acts on an extension message. Answers `false` for a peer that must go.
+priv fn on_extended(mut e: Engine, hub: Hub, slot: u64, id: u8, b: [u8], now: u64) -> bool {
+    let t = e.conns[slot].torrent
+    let to = e.conns[slot].hello.metadata
+    match id {
+        0 => {
+            if extend.read_hello(b) is .Some(h) { e.conns[slot].hello = h }
+            fetch_info(mut e, t, now)
+            true
+        },
+        extend.PEERS => {
+            if !e.torrents[t].open || now < e.conns[slot].hear_at { return true }
+            e.conns[slot].hear_at = now + HEAR_NS
+            for addr in extend.read_peers(b) { learn(mut e, hub, t, addr, false) }
+            true
+        },
+        extend.METADATA => match extend.read_part(b) {
+            .Some(.Ask { part }) => {
+                if to == 0 || e.conns[slot].outbox.len() > READ_AHEAD { return true }
+                let data: Option<std.bytes.Bytes> = if e.torrents[t].info_len == 0 { .None } else {
+                    match e.torrents[t].content {
+                        .Some(c) => c.with { c => extend.data(c.torrent.info, part) },
+                        .None => .None,
+                    }
+                }
+                if data is .Some(d) {
+                    e.conns[slot].informed = true
+                    e.up.take(d.len())
+                    wire.push_extended(mut e.conns[slot].outbox, to, d)
+                } else {
+                    wire.push_extended(mut e.conns[slot].outbox, to, extend.reject(part))
+                }
+                true
+            },
+            .Some(.Data { part, from }) => e.conns[slot].info_len == 0 || on_info(mut e, hub, slot, part, b[from..b.len()], now),
+            .Some(.Reject { .. }) => e.conns[slot].info_len == 0,
+            .None => true,
+        },
+        _ => true,
+    }
+}
+
+/// Has peers send what torrent `t`'s magnet link names. Each sends all of it, so a wrong one is found
+/// out by itself.
+priv fn fetch_info(mut e: Engine, t: u64, now: u64) {
+    if e.torrents[t].state != .Fetching || e.torrents[t].adopting { return }
+    let busy: u64 = 0
+    for c in e.conns { if c.torrent == t && c.info_len > 0 { busy += 1 } }
+    for slot in 0..e.conns.len() {
+        if busy >= FETCHERS { return }
+        let h = e.conns[slot].hello
+        if e.conns[slot].phase != .Open || e.conns[slot].torrent != t || e.conns[slot].info_len > 0 { continue }
+        if h.metadata == 0 || h.info_len == 0 || h.info_len > metainfo.MAX_TORRENT_LEN { continue }
+        e.conns[slot].info_len = h.info_len
+        e.conns[slot].info_at = now
+        ask_parts(mut e, slot)
+        busy += 1
+    }
+}
+
+priv fn ask_parts(mut e: Engine, slot: u64) {
+    let have = e.conns[slot].info.len() / extend.PART
+    let parts = (e.conns[slot].info_len + extend.PART - 1) / extend.PART
+    while e.conns[slot].info_asked < std.num.min(parts, have + PARTS_AHEAD) {
+        wire.push_extended(mut e.conns[slot].outbox, e.conns[slot].hello.metadata, extend.ask(e.conns[slot].info_asked))
+        e.conns[slot].info_asked += 1
+    }
+}
+
+/// Takes the next part of what a magnet link names. Answers `false` when it isn't the next part.
+priv fn on_info(mut e: Engine, hub: Hub, slot: u64, part: u64, data: [u8], now: u64) -> bool {
+    let t = e.conns[slot].torrent
+    let have = e.conns[slot].info.len()
+    if part != have / extend.PART || data.len() != std.num.min(extend.PART, e.conns[slot].info_len - have) { return false }
+    for c in data { e.conns[slot].info.push(c) }
+    e.conns[slot].info_at = now
+    if e.conns[slot].info.len() < e.conns[slot].info_len {
+        ask_parts(mut e, slot)
+        return true
+    }
+    let info: Vec<u8> = std.mem.replace(mut e.conns[slot].info, [])
+    e.conns[slot].info_len = 0
+    e.conns[slot].info_asked = 0
+    if e.torrents[t].adopting { return true }
+    if e.torrents[t].wanted is .Some(w) {
+        e.torrents[t].adopting = true
+        e.torrents[t].busy += 1
+        hub.queue_disk(.Adopt { id: t, slot, gen: e.conns[slot].gen, info: move info, wanted: w.clone() })
+    }
+    true
+}
+
+// The DHT.
+
+/// Sends what our node wants sent, but only to addresses the policy allows.
+priv fn send_all(e: Engine, hub: Hub, out: Vec<dht.Packet>) needs { std.sys.Net } {
+    if e.udp < 0 { return }
+    let sock = std.os.from_raw(e.udp)
+    defer { let _ = std.os.into_raw(move sock) }
+    // One that can't be sent now is one that got lost.
+    for p in out { if hub.policy.may_reach(p.to.ip()) { let _ = std.sys.Net.send_to(sock, p.to, p.data) ?? 0 } }
+}
+
+/// Introduces our node to another.
+priv fn meet(mut e: Engine, hub: Hub, addr: std.sys.SocketAddr, now: u64) needs { std.sys.Net } {
+    if !e.dht_on || !hub.policy.may_reach(addr.ip()) { return }
+    let out: Vec<dht.Packet> = []
+    e.node.greet(addr, now, mut out)
+    send_all(e, hub, out)
+}
+
+priv fn on_datagrams(mut e: Engine, hub: Hub, now: u64) needs { std.sys.Net } {
+    let out: Vec<dht.Packet> = []
+    let found: Vec<dht.Found> = []
+    let sock = std.os.from_raw(e.udp)
+    for _ in 0..MAX_DATAGRAMS {
+        let b = std.bytes.Bytes.new()
+        let .Ok(info) = (try std.sys.Net.recv_from(sock, mut b, 2048)) else { break }
+        if hub.policy.may_reach(info.addr.ip()) { e.node.on_packet(info.addr, b, now, mut out, mut found) }
+    }
+    let _ = std.os.into_raw(move sock)
+    send_all(e, hub, out)
+    for f in found { if find_torrent(e, f.hash) is .Some(t) { learn(mut e, hub, t, f.peer, false) } }
+}
+
+/// Keeps our node going, and looks for peers of every torrent that may use it.
+priv fn tick_dht(mut e: Engine, hub: Hub, now: u64) needs { std.sys.Net } {
+    if !e.dht_on { return }
+    let out: Vec<dht.Packet> = []
+    e.node.tick(now, mut out)
+    if e.node.len() < 8 && now >= e.join_at {
+        e.join_at = now + 60 * SECOND
+        let _ = hub.trackers.send(.FindNodes { hosts: hub.dht.hosts.clone() })
+    }
+    for t in 0..e.torrents.len() {
+        if !e.torrents[t].open || now < e.torrents[t].search_at || !is_active(e, t) { continue }
+        if e.node.search(e.torrents[t].info_hash, .Some(e.port), now, mut out) {
+            let eager = e.torrents[t].state == .Fetching || e.torrents[t].known.is_empty()
+            e.torrents[t].search_at = now + if eager { EAGER_SEARCH_NS } else { SEARCH_NS }
+        }
+    }
+    send_all(e, hub, out)
+    if now >= e.save_nodes_at && e.node.len() > 0 {
+        e.save_nodes_at = now + SAVE_NODES_NS
+        hub.queue_disk(.SaveNodes { nodes: e.node.nodes() })
+    }
+}
+
+/// Tells a peer of a public torrent about others we reached. Peers that dialled us aren't named, as
+/// we don't know where they listen.
+priv fn tell_peers(mut e: Engine, slot: u64, now: u64) {
+    let t = e.conns[slot].torrent
+    let id = e.conns[slot].hello.peers
+    if id == 0 || !e.torrents[t].open || now < e.conns[slot].tell_at { return }
+    let fresh: Vec<std.sys.SocketAddr> = []
+    for i in 0..e.conns.len() {
+        if i == slot || e.conns[i].phase != .Open || e.conns[i].torrent != t || fresh.len() == MAX_TOLD { continue }
+        let .Some(k) = e.conns[i].known else { continue }
+        let addr = e.torrents[t].known[k].addr
+        if !e.conns[slot].told.contains(addr) { fresh.push(addr) }
+    }
+    e.conns[slot].tell_at = now + if fresh.is_empty() { 10 * SECOND } else { TELL_NS }
+    if fresh.is_empty() { return }
+    wire.push_extended(mut e.conns[slot].outbox, id, extend.peers(fresh))
+    if e.conns[slot].told.len() > MAX_KNOWN { e.conns[slot].told.clear() }
+    for a in fresh { e.conns[slot].told.push(a) }
+}
+
 /// Acts on one message. Answers `false` for a peer that broke the protocol.
-priv fn on_message(mut e: Engine, hub: Hub, slot: u64, msg: wire.Message, b: [u8], now: u64) -> bool {
+priv fn on_message(mut e: Engine, hub: Hub, slot: u64, msg: wire.Message, b: [u8], now: u64) -> bool needs { std.sys.Net } {
     let t = e.conns[slot].torrent
     let peer = e.conns[slot].peer
+    match msg {
+        .Extended { id, from, to } => return on_extended(mut e, hub, slot, id, b[from..to], now),
+        .Port { port } => {
+            if port > 0 && e.torrents[t].open && peer_ip(e, slot) is .Some(ip) { meet(mut e, hub, std.sys.SocketAddr.from_ip(ip, port), now) }
+            return true
+        },
+        // Before the torrent is known, nothing else means anything.
+        _ => if e.torrents[t].state == .Fetching { return true },
+    }
     match msg {
         .Choke => { e.torrents[t].swarm.on_choke(peer, true); true },
         .Unchoke => { e.torrents[t].swarm.on_choke(peer, false); true },
@@ -448,13 +694,19 @@ priv fn on_message(mut e: Engine, hub: Hub, slot: u64, msg: wire.Message, b: [u8
     }
 }
 
+/// Our handshake for torrent `t`.
+priv fn shake(mut e: Engine, slot: u64, t: u64) {
+    wire.push_handshake(mut e.conns[slot].outbox, wire.Handshake { info_hash: e.torrents[t].info_hash, peer_id: e.peer_id, extended: true, dht: e.dht_on && e.torrents[t].open })
+}
+
 /// Takes a peer's handshake, answering it if the peer dialled us. Answers `false` to hang up.
-priv fn greet(mut e: Engine, slot: u64, h: wire.Handshake) -> bool {
-    let t = for i in 0..e.torrents.len() { if e.torrents[i].info_hash == h.info_hash { break i } } else { return false }
+priv fn greet(mut e: Engine, slot: u64, h: wire.Handshake, now: u64) -> bool {
+    let .Some(t) = find_torrent(e, h.info_hash) else { return false }
     let dialled = e.conns[slot].known is .Some(_)
     if dialled && e.conns[slot].torrent != t { return false }
     // Our own id means we dialled ourselves.
     if !is_active(e, t) || h.peer_id == e.peer_id { return false }
+    if e.torrents[t].state == .Fetching && !h.extended { return false }
     let peers: u64 = 0
     for c in e.conns {
         if c.phase == .Open && c.torrent == t {
@@ -463,25 +715,28 @@ priv fn greet(mut e: Engine, slot: u64, h: wire.Handshake) -> bool {
         }
     }
     if peers >= 2 * MAX_PEERS { return false }
-    if !dialled { wire.push_handshake(mut e.conns[slot].outbox, wire.Handshake { info_hash: h.info_hash, peer_id: e.peer_id }) }
+    if !dialled { shake(mut e, slot, t) }
     e.conns[slot].torrent = t
     e.conns[slot].phase = .Open
     e.conns[slot].peer_id = h.peer_id
     e.conns[slot].peer = e.torrents[t].swarm.add_peer()
     if e.conns[slot].known is .Some(k) { e.torrents[t].known[k].fails = 0 }
     if e.torrents[t].swarm.held().count() > 0 { wire.push_bitfield(mut e.conns[slot].outbox, e.torrents[t].swarm.held().as_bytes()) }
+    e.conns[slot].info_at = now
+    if h.extended { wire.push_extended(mut e.conns[slot].outbox, 0, extend.hello(e.torrents[t].info_len, e.torrents[t].open)) }
+    if h.dht && e.dht_on && e.torrents[t].open { wire.push_port(mut e.conns[slot].outbox, e.port) }
     true
 }
 
 /// Handles everything whole in a connection's inbox. Answers `false` when the peer must go.
-priv fn read_inbox(mut e: Engine, hub: Hub, slot: u64, now: u64) -> bool {
+priv fn read_inbox(mut e: Engine, hub: Hub, slot: u64, now: u64) -> bool needs { std.sys.Net } {
     let inbox = std.mem.replace(mut e.conns[slot].inbox, std.bytes.Bytes.new())
     let at: u64 = 0
     let ok = try {
         let ready = true
         if e.conns[slot].phase == .Greeting {
             if wire.read_handshake(inbox)? is .Some(h) {
-                if !greet(mut e, slot, h) { return false }
+                if !greet(mut e, slot, h, now) { return false }
                 at = wire.HANDSHAKE_LEN
             } else {
                 ready = false
@@ -517,8 +772,8 @@ priv fn on_socket(mut e: Engine, hub: Hub, ev: std.sys.PollEvent, now: u64) need
             std.sys.Net.connect_finish(sock)?
             e.conns[slot].phase = .Greeting
             e.conns[slot].heard_at = now
-            let info_hash = e.torrents[e.conns[slot].torrent].info_hash
-            wire.push_handshake(mut e.conns[slot].outbox, wire.Handshake { info_hash, peer_id: e.peer_id })
+            let t = e.conns[slot].torrent
+            shake(mut e, slot, t)
             true
         } else if ev.readable || ev.hangup {
             let n = std.sys.Net.recv_upto(sock, mut e.conns[slot].inbox, READ_MAX)?
@@ -538,31 +793,69 @@ priv fn on_socket(mut e: Engine, hub: Hub, ev: std.sys.PollEvent, now: u64) need
 }
 
 priv fn find_torrent(e: Engine, hash: [u8; 20]) -> Option<u64> {
-    for t in 0..e.torrents.len() { if e.torrents[t].info_hash == hash && e.torrents[t].content is .Some(_) { return .Some(t) } }
+    for t in 0..e.torrents.len() { if e.torrents[t].info_hash == hash && !e.torrents[t].gone { return .Some(t) } }
     .None
 }
 
 priv fn add_torrent(mut e: Engine, hub: Hub, move c: Content, move urls: Vec<str>, paused: bool) {
     if find_torrent(e, c.torrent.info_hash) is .Some(_) { return }
     // Whoever sent it checked the policy; this makes sure no private torrent gets by without that.
+    e.torrents.push_linear(blank(c.torrent.info_hash, "", paused))
+    set_content(mut e, hub, e.torrents.len() - 1, move c, move urls)
+}
+
+/// A torrent of which only the hash is known.
+priv fn blank(info_hash: [u8; 20], name: str, paused: bool) -> Torrent {
+    Torrent { name: name.clone(), info_hash, pieces: 0, piece_len: 1, total: 0, swarm: swarm.Swarm.new(1, 0, storage.Bitfield.new(0), 0), paused, urls: [], open: false, content: .None }
+}
+
+/// Gives torrent `t` its content, and has the disk look for what's there already.
+priv fn set_content(mut e: Engine, hub: Hub, t: u64, move c: Content, move urls: Vec<str>) {
     let refused = c.torrent.private && urls.is_empty()
-    let pieces = c.torrent.pieces()
     e.seed += 1
-    let t = Torrent {
-        name: printable(c.torrent.name),
-        info_hash: c.torrent.info_hash,
-        pieces,
-        piece_len: c.torrent.piece_len,
-        total: c.torrent.total,
-        swarm: swarm.Swarm.new(c.torrent.piece_len, c.torrent.total, storage.Bitfield.new(pieces), e.seed),
-        state: if refused { State.Failed } else { State.Checking },
-        error: if refused { "private torrent refused" } else { "" },
-        paused,
-        urls,
-        content: .Some(Shared.new(move c)),
+    e.torrents[t].name = printable(c.torrent.name)
+    e.torrents[t].pieces = c.torrent.pieces()
+    e.torrents[t].piece_len = c.torrent.piece_len
+    e.torrents[t].total = c.torrent.total
+    e.torrents[t].swarm = swarm.Swarm.new(c.torrent.piece_len, c.torrent.total, storage.Bitfield.new(c.torrent.pieces()), e.seed)
+    e.torrents[t].open = !c.torrent.private
+    e.torrents[t].info_len = if c.torrent.private { 0 } else { c.torrent.info.len() }
+    e.torrents[t].urls = move urls
+    e.torrents[t].url = 0
+    let next: Option<Shared<Content>> = .Some(Shared.new(move c))
+    if std.mem.replace(mut e.torrents[t].content, move next) is .Some(old) { Shared.release(move old) }
+    if refused {
+        e.torrents[t].state = .Failed
+        e.torrents[t].error = "private torrent refused: its tracker isn't in private_trackers"
+        // No tracker is left to tell.
+        e.torrents[t].announced = false
+    } else {
+        scan_now(mut e, hub, t, false)
     }
+}
+
+priv fn add_magnet(mut e: Engine, move w: Wanted, paused: bool) {
+    if find_torrent(e, w.hash) is .Some(_) { return }
+    let t = blank(w.hash, w.name, paused)
+    t.state = .Fetching
+    // It may well be private when it names a tracker of ours, so only that one gets to know.
+    t.open = w.allowed.is_empty()
+    t.urls = if t.open { w.trackers.clone() } else { w.allowed.clone() }
+    t.wanted = .Some(move w)
     e.torrents.push_linear(move t)
-    if !refused { scan_now(mut e, hub, e.torrents.len() - 1, false) }
+}
+
+/// Goes on with the torrent that a magnet link turned out to name. Its peers are dialled again, now
+/// that there's something to say to them.
+priv fn adopt_torrent(mut e: Engine, hub: Hub, t: u64, move c: Content, move urls: Vec<str>, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    drop_torrent_conns(mut e, t, now)
+    e.torrents[t].adopting = false
+    if c.torrent.private {
+        e.torrents[t].known = [k.clone() for k in e.torrents[t].known if k.vouched]
+        e.node.forget(e.torrents[t].info_hash)
+    }
+    for k in mut e.torrents[t].known { k.next_at = now }
+    set_content(mut e, hub, t, move c, move urls)
 }
 
 priv fn scan_now(mut e: Engine, hub: Hub, t: u64, fresh: bool) {
@@ -575,11 +868,19 @@ priv fn scan_now(mut e: Engine, hub: Hub, t: u64, fresh: bool) {
 priv fn on_command(mut e: Engine, hub: Hub, move c: Command, now: u64) needs { std.sys.Net, std.sys.Poll } {
     match move c {
         .Add { content, urls, paused } => add_torrent(mut e, hub, move content, move urls, paused),
+        .Fetch { wanted, paused } => add_magnet(mut e, move wanted, paused),
         .Start { hash } => {
             if find_torrent(e, hash) is .Some(t) {
                 e.torrents[t].paused = false
                 e.torrents[t].ask_at = now
-                if e.torrents[t].state == .Failed && !e.torrents[t].urls.is_empty() { e.torrents[t].recheck = true }
+                let nothing = e.torrents[t].content is .None
+                if e.torrents[t].state == .Failed && nothing {
+                    e.torrents[t].state = .Fetching
+                    e.torrents[t].adopting = false
+                    e.torrents[t].error = ""
+                } else if e.torrents[t].state == .Failed && (e.torrents[t].open || !e.torrents[t].urls.is_empty()) {
+                    e.torrents[t].recheck = true
+                }
             }
         },
         .Pause { hash } => {
@@ -589,7 +890,7 @@ priv fn on_command(mut e: Engine, hub: Hub, move c: Command, now: u64) needs { s
             }
         },
         .Recheck { hash } => {
-            if find_torrent(e, hash) is .Some(t) {
+            if find_torrent(e, hash) is .Some(t) && e.torrents[t].content is .Some(_) && (e.torrents[t].open || !e.torrents[t].urls.is_empty()) {
                 drop_torrent_conns(mut e, t, now)
                 e.torrents[t].state = .Checking
                 e.torrents[t].recheck = true
@@ -612,9 +913,10 @@ priv fn on_command(mut e: Engine, hub: Hub, move c: Command, now: u64) needs { s
 
 priv fn describe_torrent(e: Engine, hash: [u8; 20], ask: u64) -> Detail {
     let .Some(t) = find_torrent(e, hash) else { return Detail { ask } }
-    let .Some(content) = e.torrents[t].content else { return Detail { ask } }
     let held = e.torrents[t].swarm.held()
-    let out = content.with { c =>
+    let folder = if e.torrents[t].wanted is .Some(w) { w.folder.clone() } else { "" }
+    let nothing = Detail { ask, found: true, folder, private: !e.torrents[t].open }
+    let out = match e.torrents[t].content { .None => nothing, .Some(content) => content.with { c =>
         let files: Vec<FileView> = []
         for f in c.torrent.files {
             if f.pad { continue }
@@ -630,7 +932,7 @@ priv fn describe_torrent(e: Engine, hash: [u8; 20], ask: u64) -> Detail {
             files.push(FileView { path: printable(f.path), len: f.len, done })
         }
         Detail { ask, found: true, folder: c.root.clone(), private: c.torrent.private, files }
-    }
+    } }
     out.pieces = e.torrents[t].pieces
     out.piece_len = e.torrents[t].piece_len
     out.held = held.count()
@@ -640,7 +942,7 @@ priv fn describe_torrent(e: Engine, hash: [u8; 20], ask: u64) -> Detail {
         if c.phase != .Open || c.torrent != t { continue }
         let address = if c.ip is .Some(ip) { ip.text() } else if c.known is .Some(k) { e.torrents[t].known[k].addr.ip().text() } else { "" }
         out.peers.push(PeerView {
-            address, client: client_name(c.peer_id), has: e.torrents[t].swarm.count(c.peer) * 100 / out.pieces,
+            address, client: client_name(c.peer_id), has: if out.pieces > 0 { e.torrents[t].swarm.count(c.peer) * 100 / out.pieces } else { 0 },
             sent: c.queued - std.num.min(c.queued, c.outbox.len()), received: c.received, incoming: c.known is .None,
         })
     }
@@ -709,6 +1011,8 @@ priv fn on_reply(mut e: Engine, hub: Hub, t: u64, event: tracker.Event, reply: R
         e.torrents[t].downloaded = 0
         return
     }
+    // The torrent was refused meanwhile.
+    if e.torrents[t].urls.is_empty() { return }
     match reply {
         .Ok(r) => {
             e.torrents[t].announced = true
@@ -717,12 +1021,7 @@ priv fn on_reply(mut e: Engine, hub: Hub, t: u64, event: tracker.Event, reply: R
             e.torrents[t].misses = 0
             e.torrents[t].ask_at = now + r.interval_s * SECOND
             e.torrents[t].tracker = "${r.peers.len()} ${if r.peers.len() == 1 { "peer" } else { "peers" }} from ${tracker_host(e.torrents[t].urls[e.torrents[t].url])}"
-            for addr in r.peers {
-                if e.torrents[t].known.len() == MAX_KNOWN { break }
-                if !hub.policy.may_reach(addr.ip()) { continue }
-                let fresh = for k in e.torrents[t].known { if k.addr == addr { break false } } else { true }
-                if fresh { e.torrents[t].known.push(Known { addr }) }
-            }
+            for addr in r.peers { learn(mut e, hub, t, addr, true) }
         },
         .Err(why) => {
             e.torrents[t].tracker = "${tracker_host(e.torrents[t].urls[e.torrents[t].url])}: ${printable(why)}"
@@ -756,6 +1055,8 @@ priv fn on_read(mut e: Engine, hub: Hub, t: u64, slot: u64, ask: wire.Request, m
 
 /// Lets go of a removed torrent. Only its place stays.
 priv fn forget(mut e: Engine, t: u64) {
+    e.torrents[t].gone = true
+    e.torrents[t].wanted = .None
     let gone: Option<Shared<Content>> = .None
     if std.mem.replace(mut e.torrents[t].content, move gone) is .Some(c) { Shared.release(move c) }
     e.torrents[t].swarm = swarm.Swarm.new(1, 0, storage.Bitfield.new(0), 0)
@@ -816,6 +1117,15 @@ priv fn on_messages(mut e: Engine, hub: Hub, now: u64) needs { std.sys.Net, std.
             .Saved { id } => e.torrents[id].saving = false,
             .Forgotten { id } => forget(mut e, id),
             .DiskFailed { id, why } => fail_torrent(mut e, id, why, now),
+            .Adopted { id, content, urls } => adopt_torrent(mut e, hub, id, move content, move urls, now),
+            .Unfit { id, slot, gen } => {
+                e.torrents[id].adopting = false
+                if e.conns[slot].gen == gen && e.conns[slot].phase == .Open {
+                    let guilty: Vec<u64> = [e.conns[slot].peer]
+                    ban(mut e, id, guilty, now)
+                }
+            },
+            .NodesFound { nodes } => for addr in nodes { meet(mut e, hub, addr, now) },
             .Announced { id, event, reply } => on_reply(mut e, hub, id, event, reply, now),
         }
     }
@@ -824,11 +1134,13 @@ priv fn on_messages(mut e: Engine, hub: Hub, now: u64) needs { std.sys.Net, std.
 priv fn announce_now(mut e: Engine, hub: Hub, t: u64, event: tracker.Event) {
     e.torrents[t].asking = true
     e.torrents[t].event = event
+    // Until the size is known, anything but 0, which is what seeds say.
+    let left = if e.torrents[t].content is .None { wire.BLOCK } else { e.torrents[t].swarm.left() }
     let ask = tracker.Announce {
         info_hash: e.torrents[t].info_hash, peer_id: e.peer_id, port: e.port,
-        uploaded: e.torrents[t].uploaded, downloaded: e.torrents[t].downloaded, left: e.torrents[t].swarm.left(), event,
+        uploaded: e.torrents[t].uploaded, downloaded: e.torrents[t].downloaded, left, event,
     }
-    let _ = hub.trackers.send(TrackerJob { id: t, url: e.torrents[t].urls[e.torrents[t].url].clone(), ask })
+    let _ = hub.trackers.send(.Announce { id: t, url: e.torrents[t].urls[e.torrents[t].url].clone(), ask })
 }
 
 /// Has a worker save what a restart needs.
@@ -865,7 +1177,10 @@ priv fn on_tick(mut e: Engine, hub: Hub, now: u64) needs { std.sys.Net, std.sys.
             if quiet > DIAL_NS { drop_conn(mut e, slot, true, now) }
         } else if quiet > SILENT_NS || stuck || e.torrents[t].swarm.is_stalled(e.conns[slot].peer, now, STALL_NS) {
             drop_conn(mut e, slot, true, now)
+        } else if e.torrents[t].state == .Fetching && now - e.conns[slot].info_at > (if e.conns[slot].info_len > 0 { PART_NS } else { NO_INFO_NS }) {
+            drop_conn(mut e, slot, true, now)
         } else {
+            tell_peers(mut e, slot, now)
             if now - e.conns[slot].sent_at > KEEP_ALIVE_NS { wire.push_keep_alive(mut e.conns[slot].outbox) }
             // Blocks freed by a lost peer, or by a piece that failed its check, need a new taker.
             ask_peer(mut e, slot, now)
@@ -873,11 +1188,12 @@ priv fn on_tick(mut e: Engine, hub: Hub, now: u64) needs { std.sys.Net, std.sys.
             if !flush(mut e, slot, now) { drop_conn(mut e, slot, true, now) }
         }
     }
+    tick_dht(mut e, hub, now)
     let used = used_conns(e)
     for t in 0..e.torrents.len() {
         let tor = e.torrents[t]
         let due = !tor.asking && !tor.urls.is_empty() && now >= tor.ask_at
-        if tor.content is .None { continue }
+        if tor.gone { continue }
         let active = is_active(e, t)
         let leaving = (tor.paused || tor.removing is .Some(_)) && tor.announced && !tor.asking
         let finished = tor.completed && tor.announced && !tor.asking && tor.misses == 0
@@ -887,7 +1203,10 @@ priv fn on_tick(mut e: Engine, hub: Hub, now: u64) needs { std.sys.Net, std.sys.
         let forgetting = tor.forgetting
         if tor.busy == 0 {
             if removing is .Some(delete) {
-                if !forgetting && lend(mut e, t) is .Some(content) {
+                let nothing = e.torrents[t].content is .None
+                if nothing {
+                    forget(mut e, t)
+                } else if !forgetting && lend(mut e, t) is .Some(content) {
                     e.torrents[t].forgetting = true
                     hub.queue_disk(.Forget { id: t, content: move content, delete })
                 }
@@ -908,6 +1227,7 @@ priv fn on_tick(mut e: Engine, hub: Hub, now: u64) needs { std.sys.Net, std.sys.
             e.torrents[t].save_at = now + SAVE_NS
         }
         if !active { continue }
+        fetch_info(mut e, t, now)
         let open: u64 = 0
         for k in e.torrents[t].known { if k.connected { open += 1 } }
         for k in 0..e.torrents[t].known.len() {
@@ -937,13 +1257,13 @@ priv fn view_of(e: Engine) -> Snapshot {
     let out: Vec<TorrentView> = []
     for t in 0..e.torrents.len() {
         let tor = e.torrents[t]
-        if tor.content is .None { continue }
+        if tor.gone { continue }
         let peers: u64 = 0
         for c in e.conns { if c.phase == .Open && c.torrent == t { peers += 1 } }
         out.push(TorrentView {
             name: tor.name.clone(),
             hash: std.enc.hex_str(tor.info_hash),
-            state: if tor.removing is .Some(_) { "removing" } else if tor.paused && tor.state != .Checking && tor.state != .Failed { "paused" } else { match tor.state { .Checking => "checking", .Downloading => "downloading", .Done => if e.seeding { "seeding" } else { "done" }, .Failed => "failed" } },
+            state: if tor.removing is .Some(_) { "removing" } else if tor.paused && tor.state != .Checking && tor.state != .Failed { "paused" } else { match tor.state { .Fetching => "fetching", .Checking => "checking", .Downloading => "downloading", .Done => if e.seeding { "seeding" } else { "done" }, .Failed => "failed" } },
             error: tor.error.clone(),
             total: tor.total,
             left: tor.swarm.left(),
@@ -953,10 +1273,10 @@ priv fn view_of(e: Engine) -> Snapshot {
             up_rate: tor.up_rate,
             peers,
             known_peers: tor.known.len(),
-            tracker: tor.tracker.clone(),
+            tracker: if tor.urls.is_empty() { "none" } else { tor.tracker.clone() },
         })
     }
-    Snapshot { torrents: out, max_turn_us: e.max_turn_us }
+    Snapshot { torrents: out, dht_nodes: if e.dht_on { e.node.len() } else { 0 }, max_turn_us: e.max_turn_us }
 }
 
 /// Publishes the state when it changed, to readers of the hub and to open live-update streams.
@@ -1022,6 +1342,7 @@ pub fn run_engine(port: u16, until_done: bool, hub: Hub, web: http.ServerHandle)
     defer std.sys.Net.close_quiet(move v6)
     let e = Engine {
         poll: std.sys.Poll.open()?, peer_id: new_peer_id(), port, seeding: !until_done, seed: std.rand.below(std.u64.MAX) ?? 1,
+        node: dht.Dht.new(hub.dht.id, std.rand.below(std.u64.MAX) ?? 1, std.sys.Clock.now()), dht_on: hub.dht.on, save_nodes_at: std.sys.Clock.now() + 120 * SECOND,
         max_conns: hub.limits.peers, down: Bucket { rate: hub.limits.down }, up: Bucket { rate: hub.limits.up }, ticked_at: std.sys.Clock.now(),
     }
     defer {
@@ -1029,6 +1350,13 @@ pub fn run_engine(port: u16, until_done: bool, hub: Hub, web: http.ServerHandle)
     }
     std.sys.Poll.register_fd(mut e.poll, v4.borrow(), std.sys.Token { raw: LISTEN }, std.sys.Interest.of(.Readable))?
     std.sys.Poll.register_fd(mut e.poll, v6.borrow(), std.sys.Token { raw: LISTEN6 }, std.sys.Interest.of(.Readable))?
+    if e.dht_on {
+        let udp = std.sys.bind_udp(std.sys.SocketAddr.from_ip(.V4(std.sys.Ipv4Addr.from_bits(if local { 0x7f00_0001 } else { 0 })), port))?
+        std.sys.Net.set_nonblocking(udp, true) ?? ()
+        e.udp = std.os.into_raw(move udp)
+        std.sys.Poll.register(mut e.poll, e.udp, std.sys.Token { raw: DHT }, std.sys.Interest.of(.Readable))?
+        for addr in hub.dht.nodes { meet(mut e, hub, addr, std.sys.Clock.now()) }
+    }
     hub.install_waker(e.poll.waker(WAKE)?)
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
     while !hub.stop.load(std.sync.Ordering.Acquire) {
@@ -1039,6 +1367,8 @@ pub fn run_engine(port: u16, until_done: bool, hub: Hub, web: http.ServerHandle)
                 accept_all(mut e, hub, v4, now)
             } else if ev.token.raw == LISTEN6 {
                 accept_all(mut e, hub, v6, now)
+            } else if ev.token.raw == DHT {
+                on_datagrams(mut e, hub, now)
             } else if ev.token != WAKE {
                 on_socket(mut e, hub, ev, now)
             }
@@ -1051,7 +1381,7 @@ pub fn run_engine(port: u16, until_done: bool, hub: Hub, web: http.ServerHandle)
         publish(mut e, hub, web, now)
         if until_done {
             let going = for t in e.torrents {
-                if t.state == .Checking || t.state == .Downloading || (t.completed && t.announced && t.misses == 0) { break true }
+                if t.state == .Fetching || t.state == .Checking || t.state == .Downloading || (t.completed && t.announced && t.misses == 0) { break true }
             } else { false }
             if !going && !e.torrents.is_empty() { web.shutdown() }
         }

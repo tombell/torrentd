@@ -23,6 +23,7 @@
     <dl id="rates">
       <div><dt>Down</dt><dd id="down">0 B/s</dd></div>
       <div><dt>Up</dt><dd id="up">0 B/s</dd></div>
+      <div id="dht-box"><dt>DHT</dt><dd id="dht">0 nodes</dd></div>
     </dl>
     <nav>
       <button id="open-settings">Settings</button>
@@ -36,6 +37,7 @@
         <input id="filter" type="search" placeholder="Filter by name" aria-label="Filter by name">
         <select id="only" aria-label="Show">
           <option value="">All</option>
+          <option value="fetching">Fetching</option>
           <option value="downloading">Downloading</option>
           <option value="seeding">Seeding</option>
           <option value="paused">Paused</option>
@@ -73,6 +75,8 @@
   <form method="dialog">
     <h2 id="add-title">Add torrents</h2>
     <label class="drop" id="drop"><input id="files-in" type="file" accept=".torrent,application/x-bittorrent" multiple><span id="picked">Choose .torrent files, or drop them anywhere on the page</span></label>
+    <label for="links">Or magnet links, one per line</label>
+    <textarea id="links" rows="3" placeholder="magnet:?xt=urn:btih:..." autocapitalize="off" spellcheck="false"></textarea>
     <label for="folder">Folder inside <span id="base"></span></label>
     <input id="folder" placeholder="Leave empty for the folder itself" autocapitalize="off" spellcheck="false">
     <label class="check"><input id="paused" type="checkbox"> Don't start yet</label>

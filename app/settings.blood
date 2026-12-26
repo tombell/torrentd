@@ -20,6 +20,9 @@ pub struct Settings {
     pub max_peers: u64 = 200
     /// Trackers that private torrents may use.
     pub private_trackers: Vec<str> = []
+    /// Whether to find peers of public torrents through the DHT, and who to ask first.
+    pub dht: bool = true
+    pub dht_nodes: Vec<str> = ["dht.transmissionbt.com:6881", "router.bittorrent.com:6881", "router.utorrent.com:6881", "dht.libtorrent.org:25401"]
 }
 
 /// A setting or a stored file that makes no sense.

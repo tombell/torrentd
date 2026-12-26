@@ -18,6 +18,32 @@ pub fn host_of(url: str) -> str {
     std.text.lower(u.host)
 }
 
+/// Whether a tracker's URL seems to hold a user's personal key.
+fn has_key(url: str) -> bool {
+    let after = (url.split_once("://") ?? { return false }).after
+    let path = (after.split_once("/") ?? { return false }).after
+    let run: u64 = 0
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        run = if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_' { run + 1 } else { 0 }
+        if run >= 16 { return true }
+    }
+    let low = std.text.lower(path)
+    low.contains("key=") || low.contains("pass=")
+}
+
+/// Which of a magnet link's trackers the policy names. A magnet link doesn't say whether its
+/// torrent is private, so one with a personal key in a tracker's URL is refused unless that tracker
+/// is named: asking it, or strangers, for peers could cost the user their account.
+pub fn Policy.magnet(p: Policy, m: metainfo.Magnet) -> Vec<str> fails { metainfo.Refused } {
+    let allowed: Vec<str> = [u.clone() for u in m.trackers if p.private_trackers.contains(host_of(u))]
+    if !allowed.is_empty() { return allowed }
+    for u in m.trackers {
+        if has_key(u) { fail metainfo.Refused { why: "${host_of(u)} looks like a private tracker: add it to private_trackers once you know it accepts torrentd" } }
+    }
+    allowed
+}
+
 /// The trackers `t` may use, best first. A private torrent gets only the trackers named in the
 /// policy, and is refused when it has none of them.
 pub fn Policy.trackers(p: Policy, t: metainfo.Torrent) -> Vec<str> fails { metainfo.Refused } {

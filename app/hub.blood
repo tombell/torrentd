@@ -7,6 +7,33 @@ pub struct Content {
     pub torrent: metainfo.Torrent
 }
 
+/// A torrent known only by a magnet link so far.
+pub struct Wanted {
+    pub hash: [u8; 20]
+    pub name: str
+    pub folder: str
+    pub trackers: Vec<str>
+    /// Those of `trackers` that private torrents may use. With any, the torrent is taken for private
+    /// until it proves otherwise.
+    pub allowed: Vec<str>
+    /// Whether to store the torrent for the next start.
+    pub keep: bool
+}
+
+pub fn want(policy: Policy, m: metainfo.Magnet, folder: str, keep: bool) -> Wanted fails { metainfo.Refused } {
+    let allowed = policy.magnet(m)?
+    Wanted { hash: m.info_hash, name: printable(m.name ?? std.enc.hex_str(m.info_hash)), folder: folder.clone(), trackers: m.trackers.clone(), allowed, keep }
+}
+
+/// How the DHT starts: who we are, and who we knew.
+pub struct DhtStart {
+    pub on: bool
+    pub id: [u8; 20]
+    pub nodes: Vec<std.sys.SocketAddr>
+    /// Names to ask when nobody we knew answers.
+    pub hosts: Vec<str>
+}
+
 /// Slow disk work. The engine never has more than a torrent's unfinished-piece limit queued.
 pub enum DiskJob {
     /// Finds what's already on disk. Unless `fresh`, saved state is trusted where the files haven't
@@ -20,12 +47,17 @@ pub enum DiskJob {
     Save { id: u64, content: Shared<Content>, held: storage.Bitfield, uploaded: u64, downloaded: u64 }
     /// Forgets a torrent that's being removed, and with `delete` its files too.
     Forget { id: u64, content: Shared<Content>, delete: bool }
+    /// Checks the `info` value that the peer on connection `slot`, `gen` sent, and makes it a torrent.
+    Adopt { id: u64, slot: u64, gen: u32, info: Vec<u8>, wanted: Wanted }
+    SaveNodes { nodes: Vec<std.sys.SocketAddr> }
 }
 
 /// What the web server asks of the engine. One for an unknown torrent does nothing.
 pub enum Command {
     /// `urls` are the trackers it may use.
     Add { content: Content, urls: Vec<str>, paused: bool }
+    /// Finds the torrent that a magnet link names, then downloads it.
+    Fetch { wanted: Wanted, paused: bool }
     /// Starts a paused torrent, and tries a failed one again.
     Start { hash: [u8; 20] }
     Pause { hash: [u8; 20] }
@@ -37,7 +69,12 @@ pub enum Command {
     Describe { hash: [u8; 20], ask: u64 }
 }
 
-pub struct TrackerJob { pub id: u64, pub url: str, pub ask: tracker.Announce }
+/// Slow network work.
+pub enum TrackerJob {
+    Announce { id: u64, url: str, ask: tracker.Announce }
+    /// Looks up the nodes that lead into the DHT.
+    FindNodes { hosts: Vec<str> }
+}
 
 /// What a worker reports back.
 pub enum Done {
@@ -51,10 +88,14 @@ pub enum Done {
     Saved { id: u64 }
     Forgotten { id: u64 }
     DiskFailed { id: u64, why: str }
+    Adopted { id: u64, content: Content, urls: Vec<str> }
+    /// What the peer sent isn't what the magnet link names.
+    Unfit { id: u64, slot: u64, gen: u32 }
+    NodesFound { nodes: Vec<std.sys.SocketAddr> }
     Announced { id: u64, event: tracker.Event, reply: Result<tracker.Reply, str> }
 }
 
-/// The torrent a disk result is about, or `None` for a tracker's.
+/// The torrent a disk result is about, or `None` for what didn't come from the disk.
 pub fn Done.disk_torrent(d: Done) -> Option<u64> {
     match d {
         .Scanned { id, .. } => .Some(id),
@@ -64,7 +105,10 @@ pub fn Done.disk_torrent(d: Done) -> Option<u64> {
         .Saved { id } => .Some(id),
         .Forgotten { id } => .Some(id),
         .DiskFailed { id, .. } => .Some(id),
+        .Adopted { id, .. } => .Some(id),
+        .Unfit { id, .. } => .Some(id),
         .Announced { .. } => .None,
+        .NodesFound { .. } => .None,
     }
 }
 
@@ -105,7 +149,7 @@ pub struct Detail {
 pub struct TorrentView {
     pub name: str
     pub hash: str
-    /// `checking`, `downloading`, `seeding`, `paused`, `done`, `failed` or `removing`.
+    /// `fetching` (what a magnet link names), `checking`, `downloading`, `seeding`, `paused`, `done`, `failed` or `removing`.
     pub state: str
     pub error: str
     pub total: u64
@@ -124,6 +168,8 @@ pub struct TorrentView {
 @derive(std.Eq, std.Json, std.Show)
 pub struct Snapshot {
     pub torrents: Vec<TorrentView> = []
+    /// Nodes of the DHT we know, or 0 when it's off.
+    pub dht_nodes: u64 = 0
     /// The longest the engine spent on one turn, outside `Poll.wait`.
     pub max_turn_us: u64 = 0
 }
@@ -141,6 +187,7 @@ pub struct Limits {
 pub struct Hub {
     pub policy: Policy
     pub limits: Limits
+    pub dht: DhtStart
     /// The folder for what must survive a restart.
     pub home: str
     pub stop: Atomic<bool>
@@ -154,10 +201,11 @@ pub struct Hub {
     pub waker: Mutex<Option<std.sys.Waker>>
 }
 
-pub fn Hub.new(move policy: Policy, limits: Limits, home: str) -> Hub {
+pub fn Hub.new(move policy: Policy, limits: Limits, move dht: DhtStart, home: str) -> Hub {
     Hub {
         policy
         limits
+        dht
         home: home.clone()
         stop: Atomic.new(false)
         commands: std.sync.Channel.unbounded()
@@ -243,11 +291,13 @@ pub fn DiskJob.release(move j: DiskJob) {
         .Read { content, .. } => Shared.release(move content),
         .Save { content, .. } => Shared.release(move content),
         .Forget { content, .. } => Shared.release(move content),
+        .Adopt { .. } => {},
+        .SaveNodes { .. } => {},
     }
 }
 
 pub fn Hub.release(move h: Hub) {
-    let Hub { policy, limits: _, home: _, stop, commands, answers, disk, trackers, done, snapshot, waker } = move h
+    let Hub { policy, limits: _, dht: _, home: _, stop, commands, answers, disk, trackers, done, snapshot, waker } = move h
     let _ = move policy
     let _ = Atomic.into_inner(move stop)
     std.sync.Channel.release(move commands)

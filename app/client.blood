@@ -65,11 +65,12 @@ pub fn client(home: str, args: Vec<str>, o: Options) -> Option<str> needs { std.
             .Some(if out.is_empty() { "no torrents\n" } else { out })
         },
         ("add", n) if n == 2 || n == 3 => {
-            let file = curl_quote("@${std.path.resolve(word)?}") ?? { fail Refusal { why: "that file name can't be used" } }
+            let magnet = word.starts_with("magnet:")
+            let body = curl_quote(if magnet { word } else { "@${std.path.resolve(word)?}" }) ?? { fail Refusal { why: "that name can't be used" } }
             let folder = if n == 3 { std.path.resolve(args[2])? } else { "" }
             let query = "?paused=${if o.paused { "1" } else { "0" }}&folder="
             std.url.encode_component(mut query, folder)
-            let a = std.json.decode<Added>(call(home, "POST", "/api/torrents$query", "data-binary = $file")?) ?? { fail Refusal { why: "the daemon's answer makes no sense" } }
+            let a = std.json.decode<Added>(call(home, "POST", "/api/torrents$query", "${if magnet { "data-raw" } else { "data-binary" }} = $body")?) ?? { fail Refusal { why: "the daemon's answer makes no sense" } }
             .Some("added ${a.name}\n")
         },
         ("start" | "pause" | "recheck", 2) => {
@@ -103,6 +104,11 @@ priv fn change(home: str, key: str, value: str) -> str needs { std.sys.Env, std.
         "max_up" => { s.max_up = number; live = true },
         "max_peers" => { s.max_peers = number; live = true },
         "private_trackers" => { s.private_trackers = move words; live = true },
+        "dht" => {
+            if value != "on" && value != "off" { fail Wrong { why: "dht is on or off" } }
+            s.dht = value == "on"
+        },
+        "dht_nodes" => s.dht_nodes = move words,
         "folder" => { s.folder = std.path.resolve(value)?; live = true },
         "hosts" => { s.hosts = move words; live = true },
         "web_address" => s.web_address = value.clone(),

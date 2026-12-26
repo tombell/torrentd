@@ -19,3 +19,13 @@ test "a private torrent uses only trackers allowed by name" {
     let p = Policy { private_trackers: ["good.example"] }
     assert p.trackers(torrent(true)?)? == ["https://Good.example/KEY"]
 }
+
+test "a magnet link with a personal key needs its tracker allowed" {
+    let hash = "0123456789abcdef0123456789abcdef01234567"
+    let open = metainfo.parse_magnet("magnet:?xt=urn:btih:$hash&tr=udp%3A%2F%2Ftracker.example.org%3A6969%2Fannounce")?
+    let keyed = metainfo.parse_magnet("magnet:?xt=urn:btih:$hash&tr=https%3A%2F%2Fprivate.example%2F0a1b2c3d4e5f60718293a4b5%2Fannounce&tr=http%3A%2F%2Fopen.example%2Fannounce")?
+    assert (Policy {}).magnet(open)? == []
+    assert (try (Policy {}).magnet(keyed)) is .Err(_)
+    assert (Policy { private_trackers: ["private.example"] }).magnet(keyed)? == ["https://private.example/0a1b2c3d4e5f60718293a4b5/announce"]
+    assert has_key("http://t.example/announce.php?passkey=abc")
+}

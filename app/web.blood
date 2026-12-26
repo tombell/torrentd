@@ -104,18 +104,37 @@ priv fn on_login(f: Front, req: http.Request) -> http.Response needs { std.sys.F
     }
 }
 
+/// The longest magnet link accepted.
+const MAX_LINK: u64 = 65536
+
+/// The refusal of a torrent that the daemon already has.
+priv fn already(hub: Hub, hash: str) -> Option<http.Response> needs { std.sys.Fs } {
+    for t in hub.read().torrents { if t.hash == hash { return .Some(refuse(409, "Already here: ${t.name} (${t.state}).")) } }
+    if load_choice(hub.home, hash) is .Some(_) { .Some(refuse(409, "Already here.")) } else { .None }
+}
+
 priv fn on_add(f: Front, hub: Hub, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let (policy, base) = f.settings.with { mut s => (s.policy(f.allow_local), s.folder.clone()) }
     let .Some(folder) = pick_folder(base, query_value(req, "folder"), who(f, req) is .Owner) else {
         return refuse(400, "The folder must be under the download folder.")
     }
+    let paused = query_value(req, "paused") == "1"
     try {
+        let link = std.text.from_utf8_slice(req.body_bytes()[0..std.num.min(req.body_bytes().len(), MAX_LINK + 1)]) ?? ""
+        if link.starts_with("magnet:") {
+            if link.len() > MAX_LINK { return refuse(422, "Refused: that link is too long") }
+            let wanted = want(policy, metainfo.parse_magnet(link.trim())?, folder, true)?
+            let hash = std.enc.hex_str(wanted.hash)
+            if already(hub, hash) is .Some(no) { return no.clone() }
+            save_magnet(hub.home, hash, link.trim(), Choice { folder, paused })?
+            let name = wanted.name.clone()
+            hub.command(.Fetch { wanted, paused })
+            return http.Response.json(201, Added { hash, name })
+        }
         let torrent = metainfo.parse(req.body_bytes().to_vec())?
         let urls = policy.trackers(torrent)?
         let hash = std.enc.hex_str(torrent.info_hash)
-        for t in hub.read().torrents { if t.hash == hash { return refuse(409, "Already here: ${t.name} (${t.state}).") } }
-        if load_choice(hub.home, hash) is .Some(_) { return refuse(409, "Already here.") }
-        let paused = query_value(req, "paused") == "1"
+        if already(hub, hash) is .Some(no) { return no.clone() }
         save_torrent(hub.home, hash, req.body_bytes(), Choice { folder: folder.clone(), paused })?
         let name = printable(torrent.name)
         hub.command(.Add { content: Content { root: folder, torrent }, urls, paused })

@@ -1,8 +1,8 @@
 'use strict'
 // Names, paths, trackers and errors come from strangers: they only ever go in as text.
 const $ = id => document.getElementById(id)
-const STATES = { checking: 'Checking files', downloading: 'Downloading', seeding: 'Seeding', done: 'Done', paused: 'Paused', failed: 'Failed', removing: 'Removing' }
-let csrf = '', torrents = [], picked = '', events = null, settings = null, detailTimer = 0, detailTurn = 0
+const STATES = { fetching: 'Getting details', checking: 'Checking files', downloading: 'Downloading', seeding: 'Seeding', done: 'Done', paused: 'Paused', failed: 'Failed', removing: 'Removing' }
+let csrf = '', torrents = [], dhtNodes = 0, picked = '', events = null, settings = null, detailTimer = 0, detailTurn = 0
 
 const make = (tag, cls, text) => {
   const e = document.createElement(tag)
@@ -21,7 +21,9 @@ const size = n => {
 const rate = n => size(n) + '/s'
 const stateOf = t => t.state === 'downloading' && !t.peers ? 'Looking for peers' : STATES[t.state] || t.state
 // Rounded down, so that 100% always means everything.
-const percent = t => t.total ? Math.floor((t.total - t.left) * 1000 / t.total) / 10 : 100
+const percent = t => t.total ? Math.floor((t.total - t.left) * 1000 / t.total) / 10 : 0
+// Known only by a magnet link. No real torrent is empty.
+const isLink = t => !t.total
 const timeLeft = t => {
   if (t.state !== 'downloading' || !t.down_rate) return ''
   const s = t.left / t.down_rate
@@ -58,7 +60,7 @@ function showApp() {
   $('app').hidden = false
   events?.close()
   events = new EventSource('/api/events')
-  events.onmessage = e => { $('offline').hidden = true; torrents = JSON.parse(e.data).torrents; render() }
+  events.onmessage = e => { $('offline').hidden = true; const s = JSON.parse(e.data); torrents = s.torrents; dhtNodes = s.dht_nodes; render() }
   events.onerror = () => {
     $('offline').hidden = false
     // The browser gives up for good on an error answer, such as after a restart ended the session.
@@ -105,7 +107,7 @@ function row(t) {
   set(r.title, t.name)
   set(r.state, stateOf(t))
   if (r.done !== done) { r.fill.style.width = done + '%'; r.done = done }
-  set(r.left, t.left ? `${done}% of ${size(t.total)}` : size(t.total))
+  set(r.left, isLink(t) ? 'Size not known yet' : t.left ? `${done}% of ${size(t.total)}` : size(t.total))
   set(r.right, [t.down_rate && `down ${rate(t.down_rate)}`, t.up_rate && `up ${rate(t.up_rate)}`, timeLeft(t)].filter(Boolean).join(', '))
   return r.li
 }
@@ -113,6 +115,7 @@ function row(t) {
 function render() {
   set($('down'), rate(torrents.reduce((n, t) => n + t.down_rate, 0)))
   set($('up'), rate(torrents.reduce((n, t) => n + t.up_rate, 0)))
+  set($('dht'), `${dhtNodes} ${dhtNodes === 1 ? 'node' : 'nodes'}`)
   const word = $('filter').value.trim().toLowerCase(), only = $('only').value
   const shown = torrents.filter(t => t.name.toLowerCase().includes(word) && (!only || t.state === only))
     .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }) || (a.hash < b.hash ? -1 : 1))
@@ -122,7 +125,7 @@ function render() {
   const here = new Set(torrents.map(t => t.hash))
   for (const hash of rows.keys()) if (!here.has(hash)) rows.delete(hash)
   $('empty').hidden = shown.length > 0
-  set($('empty'), torrents.length ? 'No torrent matches.' : 'No torrents yet. Drop a .torrent file anywhere on this page to add one.')
+  set($('empty'), torrents.length ? 'No torrent matches.' : 'No torrents yet. Drop a .torrent file or paste a magnet link anywhere on this page to add one.')
   if (picked && !here.has(picked)) pick('')
   renderOne()
 }
@@ -134,6 +137,7 @@ function pick(hash) {
   clearTimeout(detailTimer)
   if (hash !== before) {
     for (const id of ['files', 'peers', 'facts']) $(id).replaceChildren()
+    $('map').hidden = false
     drawMap(null)
     $('detail').scrollTop = 0
   }
@@ -149,13 +153,14 @@ function renderOne() {
   if (!t) return
   $('one').className = t.state
   set($('name'), t.name)
-  set($('status'), [stateOf(t), `${percent(t)}%`, timeLeft(t)].filter(Boolean).join(', '))
+  set($('status'), [stateOf(t), isLink(t) ? '' : `${percent(t)}%`, timeLeft(t)].filter(Boolean).join(', '))
   $('why').hidden = !t.error
   set($('why'), t.error)
   const stopped = t.state === 'paused' || t.state === 'failed'
   set($('toggle'), t.state === 'failed' ? 'Try again' : stopped ? 'Start' : 'Pause')
   $('toggle').value = stopped ? 'start' : 'pause'
   for (const id of ['toggle', 'recheck', 'open-remove']) $(id).disabled = t.state === 'removing'
+  if (isLink(t)) $('recheck').disabled = true
 }
 
 async function loadDetail() {
@@ -170,11 +175,12 @@ async function loadDetail() {
 }
 
 function renderDetail(d, t) {
+  $('map').hidden = isLink(t)
   drawMap(d.map)
-  set($('legend'), `${d.held.toLocaleString()} of ${d.pieces.toLocaleString()} pieces, ${size(d.piece_len)} each`)
+  set($('legend'), isLink(t) ? 'Peers are asked what this link holds. The download starts once one of them answers.' : `${d.held.toLocaleString()} of ${d.pieces.toLocaleString()} pieces, ${size(d.piece_len)} each`)
   $('map').setAttribute('aria-label', $('legend').textContent)
-  const facts = [['Size', size(t.total)], ['Downloaded', size(t.downloaded)], ['Uploaded', size(t.uploaded)], ['Folder', d.folder],
-    ['Tracker', t.tracker], ['Privacy', d.private ? 'Private' : 'Public'], ['Hash', t.hash]]
+  const facts = [['Size', isLink(t) ? 'Not known yet' : size(t.total)], ['Downloaded', size(t.downloaded)], ['Uploaded', size(t.uploaded)], ['Folder', d.folder],
+    ['Tracker', t.tracker !== 'none' ? t.tracker : d.private ? 'None' : 'None: peers come from the DHT'], ['Privacy', d.private ? 'Private: peers come from its tracker only' : 'Public'], ['Hash', t.hash]]
   $('facts').replaceChildren(...facts.flatMap(([k, v]) => [make('dt', '', k), make('dd', '', v)]))
   const files = d.files.slice(0, 500).map(f => {
     const li = make('li')
@@ -182,7 +188,7 @@ function renderDetail(d, t) {
     return li
   })
   if (d.files.length > 500) files.push(make('li', 'hint', `and ${d.files.length - 500} more`))
-  $('files').replaceChildren(...files)
+  $('files').replaceChildren(...(files.length ? files : [make('li', 'hint', 'Not known yet.')]))
   const peers = d.peers.map(p => {
     const li = make('li')
     li.append(make('span', '', p.address), make('span', '', p.client), make('span', 'numbers', `has ${p.has}%, received ${size(p.received)}, sent ${size(p.sent)}`))
@@ -243,9 +249,12 @@ let chosen = []
 const choose = files => {
   chosen = [...files]
   set($('picked'), chosen.length ? chosen.map(f => f.name).join(', ') : 'Choose .torrent files, or drop them anywhere on the page')
-  $('add-go').disabled = !chosen.length
+  ready()
 }
-async function openAdd(files) {
+const links = () => $('links').value.split(/\s+/).filter(Boolean)
+const ready = () => { $('add-go').disabled = !chosen.length && !links().length }
+async function openAdd(files, text = '') {
+  if (!$('add').open || text) $('links').value = text
   choose(files)
   $('files-in').value = ''
   $('add-error').replaceChildren()
@@ -254,6 +263,7 @@ async function openAdd(files) {
   try { settings = await api('GET', '/api/settings'); set($('base'), settings.folder) } catch (e) { $('add-error').replaceChildren(make('li', '', e.message)) }
 }
 $('open-add').onclick = () => openAdd([])
+$('links').oninput = ready
 $('files-in').onchange = () => choose($('files-in').files)
 $('add').querySelector('form').onsubmit = async e => {
   e.preventDefault()
@@ -263,11 +273,22 @@ $('add').querySelector('form').onsubmit = async e => {
   for (const f of chosen) {
     try { await api('POST', '/api/torrents' + query, f) } catch (err) { failed.push(f); why.push(make('li', '', `${f.name}: ${err.message}`)) }
   }
+  const left = []
+  for (const link of links()) {
+    try { await api('POST', '/api/torrents' + query, link) } catch (err) { left.push(link); why.push(make('li', '', `${link.slice(0, 60)}: ${err.message}`)) }
+  }
+  $('links').value = left.join('\n')
   // Those that went in must not be sent again.
   choose(failed)
   $('add-error').replaceChildren(...why)
-  if (!failed.length) $('add').close()
+  if (!why.length) $('add').close()
 }
+addEventListener('paste', e => {
+  const text = e.clipboardData?.getData('text').trim() || ''
+  if ($('app').hidden || !text.startsWith('magnet:') || e.target.closest('input, textarea')) return
+  e.preventDefault()
+  openAdd([], text)
+})
 
 const carriesFiles = e => !$('app').hidden && [...(e.dataTransfer?.types || [])].includes('Files')
 let depth = 0
@@ -288,7 +309,7 @@ $('open-settings').onclick = async () => {
   try { settings = await api('GET', '/api/settings') } catch { return }
   for (const id of ['max_down', 'max_up', 'max_peers']) $(id).value = settings[id]
   $('private_trackers').value = settings.private_trackers.join('\n')
-  set($('fixed'), `Downloads go to ${settings.folder}. Change that with torrentd settings folder, on the machine itself.`)
+  set($('fixed'), `Downloads go to ${settings.folder}. The DHT, which finds peers for public torrents, is ${settings.dht ? 'on' : 'off'}. Change these with torrentd settings folder and torrentd settings dht, on the machine itself.`)
   $('settings').showModal()
 }
 $('settings').querySelector('form').onsubmit = async e => {
