@@ -1,0 +1,112 @@
+namespace storage
+
+/// `total` bytes that differ from one place to the next.
+fn sample(total: u64) -> Vec<u8> { [((i * 31 + i / 256) % 251).to_u8() for i in 0..total] }
+
+/// A torrent of `data` in 16-byte pieces, split into files `a/x` (10), an empty `e`, 6 of padding,
+/// and `b` (the rest). The padding's bytes in `data` must be zero.
+fn torrent_of(data: Vec<u8>) -> metainfo.Torrent fails { metainfo.Refused } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("d4:infod5:filesld6:lengthi10e4:pathl1:a1:xeed6:lengthi0e4:pathl1:eeed4:attr1:p6:lengthi6e4:pathl3:padeed6:lengthi${data.len() - 16}e4:pathl1:beee4:name1:t12:piece lengthi16e6:pieces")
+    let hashes = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < data.len() {
+        hashes.push_bytes(std.crypto.sha1(data.view_of()[at..std.num.min(at + 16, data.len())]))
+        at += 16
+    }
+    bencode.push_str(mut out, hashes)
+    out.push_str("ee")
+    metainfo.parse(std.bytes.Bytes.into_vec(move out))?
+}
+
+fn padded(total: u64) -> Vec<u8> {
+    let data = sample(total)
+    for i in 10..16 { data[i] = 0 }
+    data
+}
+
+test "blocks written in any order read back and check out" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("torrentd")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let data = padded(150)
+        let t = torrent_of(data)?
+        assert check(root, t)?.count() == 0
+
+        create_empty_files(root, t)?
+        for back in 0..t.pieces() {
+            let piece = t.pieces() - 1 - back
+            let size = t.piece_size(piece)
+            let half = size / 2
+            let at = piece * 16
+            write(root, t, piece, half, data.view_of()[at + half..at + size])?
+            write(root, t, piece, 0, data.view_of()[at..at + half])?
+        }
+        assert check(root, t)?.is_full()
+        assert std.sys.Fs.read("$root/t/a/x")? == data.view_of()[0..10].to_vec()
+        assert std.sys.Fs.read("$root/t/b")? == data.view_of()[16..150].to_vec()
+        assert std.sys.Fs.exists("$root/t/e")?
+        assert !std.sys.Fs.exists("$root/t/pad")?
+
+        // One wrong byte costs exactly its own piece, and so does a file cut short.
+        write(root, t, 3, 5, [data[53] ^ 1])?
+        let held = check(root, t)?
+        assert held.count() == t.pieces() - 1 && !held.get(3)
+        write(root, t, 3, 5, [data[53]])?
+        std.sys.Fs.write("$root/t/b", data.view_of()[16..149].to_vec())?
+        let short = check(root, t)?
+        assert short.count() == t.pieces() - 1 && !short.get(t.pieces() - 1)
+    }
+}
+
+fn write_is_unsafe(root: str, t: metainfo.Torrent, piece: u64, bytes: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { write(root, t, piece, 0, bytes)?; false } catch { Unsafe { .. } => true, _ => ? }
+}
+
+test "a link under the download folder is never followed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("torrentd")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.join("root")?
+        let outside = dir.join("outside")?
+        std.sys.Fs.make_dir_all("$root/t")?
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.Fs.write("$outside/b", [1, 2, 3])?
+        let data = padded(40)
+        let t = torrent_of(data)?
+
+        std.sys.Fs.symlink(outside, "$root/t/a")?
+        assert write_is_unsafe(root, t, 0, data.view_of()[0..10])?
+        assert !std.sys.Fs.exists("$outside/x")?
+        std.sys.Fs.symlink("$outside/b", "$root/t/b")?
+        assert write_is_unsafe(root, t, 1, data.view_of()[16..32])?
+        assert std.sys.Fs.read("$outside/b")? == [1, 2, 3]
+        let refused = try { check(root, t)?; false } catch { Unsafe { .. } => true, _ => ? }
+        assert refused
+    }
+}
+
+test "every range maps to file parts that cover it exactly" (_seed: u64, mut t: std.Tape) {
+    let tor = torrent_of(padded(t.uint_span(17, 200)))?
+    let piece = t.pick(tor.pieces())
+    let begin = t.pick(tor.piece_size(piece) + 1)
+    let len = t.pick(tor.piece_size(piece) - begin + 1)
+    let at = piece * tor.piece_len + begin
+    for s in spans(tor, piece, begin, len) {
+        assert s.len > 0
+        assert tor.files[s.file].offset + s.offset == at
+        assert s.offset + s.len <= tor.files[s.file].len
+        at += s.len
+    }
+    assert at == piece * tor.piece_len + begin + len
+}
+
+test "a bitfield packs its first piece into the high bit" {
+    let b = Bitfield.new(10)
+    b.set(0)
+    b.set(9)
+    assert b.as_bytes().to_vec() == [128, 64]
+    assert b.get(9) && !b.get(8)
+    assert b.count() == 2
+}

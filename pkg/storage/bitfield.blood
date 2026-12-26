@@ -1,0 +1,30 @@
+/// Which pieces are held, packed as the peer protocol sends them: high bit first.
+namespace storage
+
+@derive(std.Eq, std.Show)
+pub struct Bitfield {
+    priv bits: Vec<u8>
+    priv len: u64
+}
+
+pub fn Bitfield.new(len: u64) -> Bitfield {
+    Bitfield { bits: Vec.filled((len + 7) / 8, 0), len }
+}
+
+pub fn Bitfield.len(b: Bitfield) -> u64 { b.len }
+
+pub fn Bitfield.as_bytes(b: Bitfield) -> [u8] from { b } { b.bits.view_of() }
+
+fn mask(i: u64) -> u8 { 128u8 >> (i % 8).to_u8() }
+
+pub fn Bitfield.get(b: Bitfield, i: u64) -> bool requires i < b.len { b.bits[i / 8] & mask(i) != 0 }
+
+pub fn Bitfield.set(mut b: Bitfield, i: u64) requires i < b.len { b.bits[i / 8] |= mask(i) }
+
+pub fn Bitfield.count(b: Bitfield) -> u64 {
+    let n: u64 = 0
+    for i in 0..b.len { if b.get(i) { n += 1 } }
+    n
+}
+
+pub fn Bitfield.is_full(b: Bitfield) -> bool { b.count() == b.len }
