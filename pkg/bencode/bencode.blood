@@ -1,0 +1,181 @@
+/// Bencode (BEP 3): a parser for untrusted input, and the two writers an encoder needs.
+///
+/// A document parses into one flat list of nodes over the original bytes, so nothing recurses and
+/// [[Doc.raw]] can answer the exact bytes of a value, which is what an info hash covers.
+namespace bencode
+
+pub const MAX_DEPTH: u64 = 32
+/// The most values one document may hold.
+pub const MAX_NODES: u64 = 2_000_000
+
+/// Input that isn't bencode, and where it stopped being so.
+@derive(std.Eq, std.Show)
+pub struct Bad {
+    pub at: u64
+    pub why: str
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Kind { Int, Str, List, Dict }
+
+@derive(Copy)
+priv struct Node {
+    kind: Kind
+    start: u64
+    end: u64
+    /// Where a string's content starts.
+    body: u64 = 0
+    num: i64 = 0
+    /// The node after this one and everything inside it.
+    next: u64
+}
+
+@derive(Copy)
+priv struct Open { node: u64, items: u64 }
+
+pub struct Doc {
+    priv bytes: Vec<u8>
+    priv nodes: Vec<Node>
+}
+
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// The number in `b[from..]` and the offset after it. No sign, no leading zero, 18 digits at most.
+priv fn digits(b: [u8], from: u64) -> (u64, u64) fails { Bad } {
+    let at = from
+    let n: u64 = 0
+    while at < b.len() && is_digit(b[at]) {
+        if at - from == 18 { fail Bad { at: from, why: "number too large" } }
+        n = n * 10 + (b[at] - '0').to_u64()
+        at += 1
+    }
+    if at == from { fail Bad { at: from, why: "expected a digit" } }
+    if at - from > 1 && b[from] == '0' { fail Bad { at: from, why: "leading zero" } }
+    (n, at)
+}
+
+priv fn expect(b: [u8], at: u64, c: u8) fails { Bad } {
+    if at >= b.len() { fail Bad { at, why: "cut short" } }
+    if b[at] != c { fail Bad { at, why: "unexpected byte" } }
+}
+
+/// The int or string starting at `at`, as a node that will sit at `index`.
+priv fn scalar(b: [u8], at: u64, index: u64) -> Node fails { Bad } {
+    if b[at] == 'i' {
+        let negative = at + 1 < b.len() && b[at + 1] == '-'
+        let (n, end) = digits(b, if negative { at + 2 } else { at + 1 })?
+        if negative && n == 0 { fail Bad { at, why: "negative zero" } }
+        expect(b, end, 'e')?
+        let num = if negative { 0 - n.to_i64() } else { n.to_i64() }
+        return Node { kind: .Int, start: at, end: end + 1, num, next: index + 1 }
+    }
+    let (len, colon) = digits(b, at)?
+    expect(b, colon, ':')?
+    let body = colon + 1
+    if len > b.len() - body { fail Bad { at, why: "string runs past the end" } }
+    Node { kind: .Str, start: at, end: body + len, body, next: index + 1 }
+}
+
+/// Parses `bytes` as exactly one value. Dictionary keys may be out of order, as some real torrents
+/// have them; of a repeated key, lookups see the first.
+pub fn parse(move bytes: Vec<u8>) -> Doc fails { Bad } {
+    let nodes: Vec<Node> = []
+    let open: Vec<Open> = []
+    let at: u64 = 0
+    while true {
+        if at >= bytes.len() { fail Bad { at, why: "cut short" } }
+        let c = bytes[at]
+        if c == 'e' {
+            let .Ok(top) = (try open.pop()) else { fail Bad { at, why: "unexpected end marker" } }
+            if nodes[top.node].kind == .Dict && top.items % 2 == 1 {
+                fail Bad { at, why: "key without a value" }
+            }
+            at += 1
+            nodes[top.node].end = at
+            nodes[top.node].next = nodes.len()
+        } else {
+            if nodes.len() == MAX_NODES { fail Bad { at, why: "too many values" } }
+            let depth = open.len()
+            if depth > 0 {
+                let top = open[depth - 1]
+                if nodes[top.node].kind == .Dict && top.items % 2 == 0 && !is_digit(c) {
+                    fail Bad { at, why: "key is not a string" }
+                }
+                open[depth - 1].items += 1
+            }
+            if c == 'l' || c == 'd' {
+                if depth == MAX_DEPTH { fail Bad { at, why: "nested too deeply" } }
+                open.push(Open { node: nodes.len(), items: 0 })
+                nodes.push(Node { kind: if c == 'l' { Kind.List } else { Kind.Dict }, start: at, end: at, next: 0 })
+                at += 1
+            } else {
+                let node = scalar(bytes, at, nodes.len())?
+                at = node.end
+                nodes.push(node)
+            }
+        }
+        if open.is_empty() { break }
+    }
+    if at != bytes.len() { fail Bad { at, why: "bytes after the value" } }
+    Doc { bytes: move bytes, nodes: move nodes }
+}
+
+/// The outermost value.
+pub const ROOT: u64 = 0
+
+pub fn Doc.kind(d: Doc, id: u64) -> Kind { d.nodes[id].kind }
+
+/// The value's own encoding, byte for byte as it was read.
+pub fn Doc.raw(d: Doc, id: u64) -> [u8] from { d } {
+    let n = d.nodes[id]
+    d.bytes.view_of()[n.start..n.end]
+}
+
+pub fn Doc.int(d: Doc, id: u64) -> Option<i64> {
+    let n = d.nodes[id]
+    if n.kind == .Int { .Some(n.num) } else { .None }
+}
+
+pub fn Doc.str(d: Doc, id: u64) -> Option<[u8]> from { d } {
+    let n = d.nodes[id]
+    if n.kind == .Str { .Some(d.bytes.view_of()[n.body..n.end]) } else { .None }
+}
+
+/// The value under `key`, or `None` when `id` is not a dictionary or lacks it.
+pub fn Doc.get(d: Doc, id: u64, key: str) -> Option<u64> {
+    let n = d.nodes[id]
+    if n.kind != .Dict { return .None }
+    let want = std.bytes.of_str(key)
+    let at = id + 1
+    while at < n.next {
+        let k = d.nodes[at]
+        if d.bytes.view_of()[k.body..k.end] == want.view_of() { return .Some(at + 1) }
+        at = d.nodes[at + 1].next
+    }
+    .None
+}
+
+/// A list's values in order, or `None` when `id` is not a list.
+pub fn Doc.items(d: Doc, id: u64) -> Option<Vec<u64>> {
+    let n = d.nodes[id]
+    if n.kind != .List { return .None }
+    let out: Vec<u64> = []
+    let at = id + 1
+    while at < n.next {
+        out.push(at)
+        at = d.nodes[at].next
+    }
+    .Some(out)
+}
+
+pub fn push_int(mut out: std.bytes.Bytes, n: i64) {
+    out.push_byte('i')
+    out.push_i64(n)
+    out.push_byte('e')
+}
+
+pub fn push_str(mut out: std.bytes.Bytes, s: [u8]) {
+    out.push_u64(s.len())
+    out.push_byte(':')
+    out.push_bytes(s)
+}

@@ -1,0 +1,44 @@
+namespace bencode
+
+fn doc(s: str) -> Doc fails { Bad } { parse(std.bytes.of_str(s))? }
+
+fn why(s: str) -> str {
+    try { doc(s)?; "accepted" } catch { Bad { why, .. } => why }
+}
+
+test "reads nested values and answers their exact bytes" {
+    let d = doc("d4:infod6:lengthi42ee4:listl1:ai-7eld1:x0:eee4:tail2:oke")?
+    let .Some(info) = d.get(ROOT, "info") else { assert false; return }
+    assert std.text.from_utf8_slice(d.raw(info))? == "d6:lengthi42ee"
+    let .Some(list) = d.get(ROOT, "list") else { assert false; return }
+    let items = d.items(list) ?? []
+    assert items.len() == 3
+    assert d.int(items[1]) == .Some(-7)
+    // The key after a nested list is still found.
+    let .Some(tail) = d.get(ROOT, "tail") else { assert false; return }
+    assert std.text.from_utf8_slice(d.str(tail) ?? [])? == "ok"
+    assert d.get(ROOT, "missing") is .None
+    assert d.get(info, "list") is .None
+}
+
+test "refuses malformed input" {
+    for s in ["", "i", "i1", "ie", "i-e", "i-0e", "i01e", "i+1e", "l", "d", "e", "5:abc", "01:a", "1a", "di1ei2ee", "d1:ae", "i1ei2e", "le ", "99999999999999999999:a", "i9999999999999999999e"] {
+        assert why(s) != "accepted"
+    }
+}
+
+test "nesting is limited" {
+    let deepest = "${std.text.repeat("l", MAX_DEPTH)}${std.text.repeat("e", MAX_DEPTH)}"
+    assert why(deepest) == "accepted"
+    assert why("l${deepest}e") == "nested too deeply"
+}
+
+test "arbitrary bytes never trap, and an accepted value spans its input" (_seed: u64, mut t: std.Tape) {
+    let alphabet = std.bytes.of_str("deil:0123456789-ax")
+    let bytes = t.vec(40) { mut t => alphabet[t.pick(alphabet.len())] }
+    let len = bytes.len()
+    try {
+        let d = parse(move bytes)?
+        assert d.raw(ROOT).len() == len
+    } catch { Bad { at, .. } => assert at <= len }
+}
