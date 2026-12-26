@@ -1,0 +1,152 @@
+/// Tracker messages: HTTP announces (BEP 3, 7, 23) and UDP ones (BEP 15), without the sockets.
+namespace tracker
+
+/// Peers kept from one reply.
+pub const MAX_PEERS: u64 = 1000
+const MIN_INTERVAL_S: u64 = 60
+const MAX_INTERVAL_S: u64 = 7200
+/// The fixed number that opens a UDP tracker conversation.
+const UDP_MAGIC: u64 = 0x41727101980
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Event { None, Completed, Started, Stopped }
+
+pub struct Announce {
+    pub info_hash: [u8; 20]
+    pub peer_id: [u8; 20]
+    pub port: u16
+    pub uploaded: u64
+    pub downloaded: u64
+    pub left: u64
+    pub event: Event
+}
+
+@derive(std.Eq)
+pub struct Reply {
+    pub interval_s: u64
+    pub peers: Vec<std.sys.SocketAddr>
+}
+
+/// The tracker said no, or said nothing we understand.
+@derive(std.Eq, std.Show)
+pub struct Failed { pub why: str }
+
+/// `url` with the announce in its query, keeping any query it already has.
+pub fn http_url(url: str, a: Announce) -> str {
+    let out = url.clone()
+    out.push(if url.contains("?") { "&" } else { "?" })
+    out.push("info_hash=")
+    std.url.encode_component_bytes(mut out, a.info_hash)
+    out.push("&peer_id=")
+    std.url.encode_component_bytes(mut out, a.peer_id)
+    out.push("&port=${a.port}&uploaded=${a.uploaded}&downloaded=${a.downloaded}&left=${a.left}&compact=1&numwant=100")
+    match a.event {
+        .None => {},
+        .Completed => out.push("&event=completed"),
+        .Started => out.push("&event=started"),
+        .Stopped => out.push("&event=stopped"),
+    }
+    out
+}
+
+fn interval(raw: i64) -> u64 {
+    std.num.clamp(std.num.max(raw, 0).to_u64(), MIN_INTERVAL_S, MAX_INTERVAL_S)
+}
+
+/// Appends the packed addresses in `b`, each an IP of `ip_len` bytes and a port.
+priv fn push_compact(mut out: Vec<std.sys.SocketAddr>, b: [u8], ip_len: u64) {
+    let each = ip_len + 2
+    for i in 0..b.len() / each {
+        if out.len() == MAX_PEERS { return }
+        let at = i * each
+        let port = (b[at + ip_len].to_u16() << 8) | b[at + ip_len + 1].to_u16()
+        let ip: std.sys.IpAddr = if ip_len == 4 {
+            .V4(std.sys.Ipv4Addr.from_octets([b[at], b[at + 1], b[at + 2], b[at + 3]]))
+        } else {
+            let raw: [u8; 16] = [0; 16]
+            for j in 0..16 { raw[j] = b[at + j] }
+            .V6(std.sys.Ipv6Addr.from_octets(raw))
+        }
+        if port != 0 { out.push(std.sys.SocketAddr.from_ip(ip, port)) }
+    }
+}
+
+pub fn read_http(move bytes: Vec<u8>) -> Reply fails { Failed } {
+    let d = try { bencode.parse(move bytes)? } catch {
+        bencode.Bad { .. } => fail Failed { why: "the reply is not from a tracker" },
+    }
+    if d.get(bencode.ROOT, "failure reason") is .Some(id) {
+        fail Failed { why: "tracker: ${std.text.from_utf8_slice(d.str(id) ?? []) ?? "refused"}" }
+    }
+    let .Some(interval_id) = d.get(bencode.ROOT, "interval") else {
+        fail Failed { why: "the reply has no interval" }
+    }
+    let peers: Vec<std.sys.SocketAddr> = []
+    if d.get(bencode.ROOT, "peers") is .Some(id) {
+        push_compact(mut peers, d.str(id) ?? [], 4)
+        // The older form: a list of dictionaries.
+        for entry in d.items(id) ?? [] {
+            if peers.len() == MAX_PEERS { break }
+            let ip = std.text.from_utf8_slice(d.str(d.get(entry, "ip") ?? entry) ?? []) ?? ""
+            let port = d.int(d.get(entry, "port") ?? entry) ?? 0
+            if port > 0 && port < 65536 {
+                if (try std.sys.SocketAddr.parse_ip(ip, port.to_u16())) is .Ok(addr) { peers.push(addr) }
+            }
+        }
+    }
+    if d.get(bencode.ROOT, "peers6") is .Some(id) { push_compact(mut peers, d.str(id) ?? [], 16) }
+    Reply { interval_s: interval(d.int(interval_id) ?? 0), peers }
+}
+
+pub fn udp_connect(transaction: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_u64_be(UDP_MAGIC)
+    out.push_u32_be(0)
+    out.push_u32_be(transaction)
+    out
+}
+
+/// Checks a UDP reply's header. Answers `None` for a packet that isn't the one waited for.
+priv fn udp_body(b: [u8], action: u32, transaction: u32) -> Option<std.bytes.Reader> from { b } fails { Failed } {
+    let r = std.bytes.Reader.new(b)
+    let got = r.u32_be() ?? 99
+    if r.u32_be() != .Some(transaction) { return .None }
+    if got == 3 { fail Failed { why: "tracker: ${std.text.from_utf8_slice(b[8..b.len()]) ?? "refused"}" } }
+    if got != action { return .None }
+    .Some(r)
+}
+
+/// The connection id a tracker granted, or `None` for some other packet.
+pub fn read_udp_connect(b: [u8], transaction: u32) -> Option<u64> fails { Failed } {
+    let .Some(r) = udp_body(b, 0, transaction)? else { return .None }
+    r.u64_be()
+}
+
+pub fn udp_announce(connection: u64, transaction: u32, a: Announce) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(98)
+    out.push_u64_be(connection)
+    out.push_u32_be(1)
+    out.push_u32_be(transaction)
+    out.push_bytes(a.info_hash)
+    out.push_bytes(a.peer_id)
+    out.push_u64_be(a.downloaded)
+    out.push_u64_be(a.left)
+    out.push_u64_be(a.uploaded)
+    out.push_u32_be(match a.event { .None => 0, .Completed => 1, .Started => 2, .Stopped => 3 })
+    out.push_u32_be(0)
+    out.push_u32_be(transaction)
+    out.push_u32_be(100)
+    out.push_u16_be(a.port)
+    out
+}
+
+/// The answer to an announce, or `None` for some other packet. Peers are IPv6 when the tracker was
+/// reached over IPv6.
+pub fn read_udp_announce(b: [u8], transaction: u32, v6: bool) -> Option<Reply> fails { Failed } {
+    let .Some(r) = udp_body(b, 1, transaction)? else { return .None }
+    let .Some(wait) = r.u32_be() else { return .None }
+    if b.len() < 20 { return .None }
+    let peers: Vec<std.sys.SocketAddr> = []
+    push_compact(mut peers, b[20..b.len()], if v6 { 16 } else { 4 })
+    .Some(Reply { interval_s: interval(wait.to_i64()), peers })
+}

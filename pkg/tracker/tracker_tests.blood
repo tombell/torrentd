@@ -1,0 +1,52 @@
+namespace tracker
+
+fn ask() -> Announce {
+    let hash: [u8; 20] = [97; 20]
+    hash[0] = 0
+    hash[1] = 255
+    Announce { info_hash: hash, peer_id: [98; 20], port: 6881, uploaded: 1, downloaded: 2, left: 3, event: .Started }
+}
+
+test "an HTTP announce escapes its bytes and keeps the tracker's own query" {
+    let url = http_url("https://t/a?key=K", ask())
+    assert url.starts_with("https://t/a?key=K&info_hash=%00%FFaaaaaaaaaaaaaaaaaa&peer_id=bbbbbbbbbbbbbbbbbbbb&port=6881&uploaded=1&downloaded=2&left=3")
+    assert url.ends_with("&event=started")
+}
+
+fn texts(peers: Vec<std.sys.SocketAddr>) -> Vec<str> { [p.text() for p in peers] }
+
+test "both forms of HTTP peer list are read" {
+    let packed = std.bytes.Bytes.new()
+    packed.push_str("d8:intervali900e5:peers12:")
+    packed.push_bytes([1, 2, 3, 4, 26, 225, 5, 6, 7, 8, 0, 0])
+    packed.push_str("e")
+    let r = read_http(std.bytes.Bytes.into_vec(move packed))?
+    assert r.interval_s == 900
+    // Port 0 can't be dialled.
+    assert texts(r.peers) == ["1.2.3.4:6881"]
+    let listed = read_http(std.bytes.of_str("d8:intervali1e5:peersld2:ip7:1.2.3.44:porti80eed2:ip4:evil4:porti80eeee"))?
+    assert texts(listed.peers) == ["1.2.3.4:80"]
+    assert listed.interval_s == 60
+}
+
+fn why(s: str) -> str { try { read_http(std.bytes.of_str(s))?; "ok" } catch { Failed { why } => why } }
+
+test "a tracker's refusal is passed on" {
+    assert why("d14:failure reason6:bannede") == "tracker: banned"
+    assert why("<html>") == "the reply is not from a tracker"
+    assert why("de") == "the reply has no interval"
+}
+
+test "UDP replies must match the transaction" {
+    assert udp_connect(7).len() == 16
+    assert udp_announce(1, 7, ask()).len() == 98
+    let granted: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 1, 2]
+    assert read_udp_connect(granted, 7)? == .Some(258)
+    assert read_udp_connect(granted, 8)? is .None
+    let peers: [u8; 26] = [0, 0, 0, 1, 0, 0, 0, 7, 0, 0, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 0, 80]
+    let .Some(r) = read_udp_announce(peers, 7, false)? else { assert false; return }
+    assert r.interval_s == 1800
+    assert texts(r.peers) == ["1.2.3.4:80"]
+    assert (try read_udp_announce([0, 0, 0, 3, 0, 0, 0, 7, 110, 111], 7, false)) == .Err(Failed { why: "tracker: no" })
+    for n in 0..20 { assert read_udp_announce(peers[0..n], 7, false)? is .None }
+}

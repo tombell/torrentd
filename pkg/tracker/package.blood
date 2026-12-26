@@ -1,0 +1,4 @@
+Package {
+    name: "tracker"
+    deps: [Dep { name: "bencode" }]
+}
