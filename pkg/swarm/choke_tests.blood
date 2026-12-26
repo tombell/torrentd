@@ -1,0 +1,9 @@
+namespace swarm
+
+test "the best peers and the lucky one get the places" {
+    let askers: Vec<Asker> = [Asker { id: 0, score: 5 }, Asker { id: 1, score: 9 }, Asker { id: 2, score: 0 }, Asker { id: 3, score: 7 }]
+    assert choose(askers, 3, .Some(2)) == [2, 1, 3]
+    assert choose(askers, 2, .Some(9)) == [1, 3]
+    assert choose(askers, 9, .None).len() == 4
+    assert choose([], 3, .Some(1)) == []
+}

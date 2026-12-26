@@ -89,6 +89,34 @@ pub fn write(root: str, t: metainfo.Torrent, piece: u64, begin: u64, bytes: [u8]
     }
 }
 
+/// What a file looked like, to tell later whether anything has touched it. A missing file is all 0.
+@derive(Copy, std.Eq, std.Json, std.Show)
+pub struct Stamp {
+    pub len: u64
+    pub modified_ns: i64
+}
+
+/// A stamp for each of the torrent's files, in order. With `flush`, their data is put on the disk
+/// first, so that a stamp never vouches for bytes a power cut could lose.
+pub fn stamps(root: str, t: metainfo.Torrent, flush: bool) -> Vec<Stamp> needs { std.sys.Fs } fails { std.sys.IoError, Unsafe } {
+    let out: Vec<Stamp> = []
+    for f in t.files {
+        out.push(if f.pad { Stamp { len: 0, modified_ns: 0 } } else { stamp(root, f.path, flush)? })
+    }
+    out
+}
+
+priv fn stamp(root: str, path: str, flush: bool) -> Stamp needs { std.sys.Fs } fails { std.sys.IoError, Unsafe } {
+    let fd = try { open_file(root, path, false)? } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => return Stamp { len: 0, modified_ns: 0 },
+        e => fail e,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    if flush { std.sys.Fs.sync(fd, .Ordered)? }
+    let s = std.sys.Fs.stat_fd(fd)?
+    Stamp { len: s.len, modified_ns: s.modified.ns }
+}
+
 /// Makes the torrent's empty files, which no piece covers.
 pub fn create_empty_files(root: str, t: metainfo.Torrent) needs { std.sys.Fs } fails { std.sys.IoError, Unsafe } {
     for f in t.files {
@@ -151,12 +179,12 @@ pub enum Refusal {
     Unsafe(Unsafe)
 }
 
-priv fn check_chunk(root: str, t: metainfo.Torrent, first: u64) -> Checked needs { std.sys.Fs } {
+priv fn check_chunk(root: str, t: metainfo.Torrent, known: Bitfield, first: u64) -> Checked needs { std.sys.Fs } {
     let buf = std.bytes.Bytes.with_capacity(READ_LEN)
     let good: Vec<u64> = []
     try {
         for piece in first..std.num.min(first + CHECK_CHUNK, t.pieces()) {
-            if check_piece(root, t, piece, mut buf)? { good.push(piece) }
+            if known.get(piece) || check_piece(root, t, piece, mut buf)? { good.push(piece) }
         }
         .Pieces(move good)
     } catch {
@@ -165,11 +193,12 @@ priv fn check_chunk(root: str, t: metainfo.Torrent, first: u64) -> Checked needs
     }
 }
 
-/// Checks every piece, on as many threads as `Tasks` gives. Missing files count as pieces not held.
-pub fn check(root: str, t: metainfo.Torrent) -> Bitfield needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Unsafe } {
+/// Checks every piece that isn't in `known`, on as many threads as `Tasks` gives, and answers all
+/// that are good. Missing files count as pieces not held.
+pub fn check(root: str, t: metainfo.Torrent, known: Bitfield) -> Bitfield needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Unsafe } {
     let starts: Vec<u64> = [i * CHECK_CHUNK for i in 0..(t.pieces() + CHECK_CHUNK - 1) / CHECK_CHUNK]
     let held = Bitfield.new(t.pieces())
-    let parts = std.tasks.par_map_dynamic(starts, 1) { first => check_chunk(root, t, first) }
+    let parts = std.tasks.par_map_dynamic(starts, 1) { first => check_chunk(root, t, known, first) }
     for part in parts {
         match part {
             .Pieces(good) => for piece in good { held.set(piece) },

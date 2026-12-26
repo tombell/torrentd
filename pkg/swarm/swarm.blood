@@ -148,6 +148,9 @@ pub fn Swarm.on_choke(mut s: Swarm, id: u64, choking: bool) {
     if choking { release_all(mut s, id) }
 }
 
+/// Whether a peer has every piece, and so wants none from us.
+pub fn Swarm.is_seed(s: Swarm, id: u64) -> bool { s.peers[id].has.is_full() }
+
 /// Whether a peer has any piece we lack.
 pub fn Swarm.wants(s: Swarm, id: u64) -> bool {
     let theirs = s.peers[id].has.as_bytes()
@@ -223,10 +226,11 @@ priv fn pick(mut s: Swarm, id: u64) -> Option<wire.Request> {
     .None
 }
 
-/// Appends the requests to send `id` now, keeping [[PIPELINE]] of them outstanding.
-pub fn Swarm.fill(mut s: Swarm, id: u64, now: u64, mut out: Vec<wire.Request>) {
+/// Appends at most `most` requests to send `id` now, keeping up to [[PIPELINE]] outstanding.
+pub fn Swarm.fill(mut s: Swarm, id: u64, now: u64, most: u64, mut out: Vec<wire.Request>) {
     if s.peers[id].choking { return }
-    while s.peers[id].inflight.len() < PIPELINE {
+    let start = out.len()
+    while out.len() - start < most && s.peers[id].inflight.len() < PIPELINE {
         let .Some(r) = pick(mut s, id) else { return }
         let .Some(at) = partial_of(s, r.piece) else { return }
         s.partials[at].asked[r.begin / wire.BLOCK] += 1

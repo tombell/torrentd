@@ -1,0 +1,20 @@
+/// Who gets to download from us.
+namespace swarm
+
+/// A peer that wants our data, and how many bytes it earned its place with lately.
+@derive(Copy)
+pub struct Asker { pub id: u64, pub score: u64 }
+
+/// The peers to upload to: the best `slots - 1`, and `lucky`, whoever that is, so that newcomers
+/// with nothing to offer yet get a first chance. A `lucky` that isn't asking leaves its place to
+/// the next best.
+pub fn choose(askers: [Asker], slots: u64, lucky: Option<u64>) -> Vec<u64> {
+    let order = askers.to_vec()
+    order.sort_by { a, b => b.score.cmp(a.score) }
+    let out: Vec<u64> = []
+    if lucky is .Some(id) {
+        for a in order { if a.id == id { out.push(id) } }
+    }
+    for a in order { if out.len() < slots && !out.contains(a.id) { out.push(a.id) } }
+    out
+}

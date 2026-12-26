@@ -11,6 +11,13 @@ pub fn Bitfield.new(len: u64) -> Bitfield {
     Bitfield { bits: Vec.filled((len + 7) / 8, 0), len }
 }
 
+/// `bits` as a bitfield of `len` pieces, or `None` when it has the wrong size or stray bits.
+pub fn Bitfield.from_bytes(bits: [u8], len: u64) -> Option<Bitfield> {
+    if bits.len() != (len + 7) / 8 { return .None }
+    if len % 8 != 0 && bits[bits.len() - 1] & (255u8 >> (len % 8).to_u8()) != 0 { return .None }
+    .Some(Bitfield { bits: bits.to_vec(), len })
+}
+
 pub fn Bitfield.len(b: Bitfield) -> u64 { b.len }
 
 pub fn Bitfield.as_bytes(b: Bitfield) -> [u8] from { b } { b.bits.view_of() }

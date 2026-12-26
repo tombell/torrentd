@@ -32,7 +32,7 @@ test "blocks written in any order read back and check out" {
         let root = dir.path()
         let data = padded(150)
         let t = torrent_of(data)?
-        assert check(root, t)?.count() == 0
+        assert check(root, t, Bitfield.new(t.pieces()))?.count() == 0
 
         create_empty_files(root, t)?
         for back in 0..t.pieces() {
@@ -43,7 +43,7 @@ test "blocks written in any order read back and check out" {
             write(root, t, piece, half, data.view_of()[at + half..at + size])?
             write(root, t, piece, 0, data.view_of()[at..at + half])?
         }
-        assert check(root, t)?.is_full()
+        assert check(root, t, Bitfield.new(t.pieces()))?.is_full()
         assert std.sys.Fs.read("$root/t/a/x")? == data.view_of()[0..10].to_vec()
         assert std.sys.Fs.read("$root/t/b")? == data.view_of()[16..150].to_vec()
         assert std.sys.Fs.exists("$root/t/e")?
@@ -51,11 +51,11 @@ test "blocks written in any order read back and check out" {
 
         // One wrong byte costs exactly its own piece, and so does a file cut short.
         write(root, t, 3, 5, [data[53] ^ 1])?
-        let held = check(root, t)?
+        let held = check(root, t, Bitfield.new(t.pieces()))?
         assert held.count() == t.pieces() - 1 && !held.get(3)
         write(root, t, 3, 5, [data[53]])?
         std.sys.Fs.write("$root/t/b", data.view_of()[16..149].to_vec())?
-        let short = check(root, t)?
+        let short = check(root, t, Bitfield.new(t.pieces()))?
         assert short.count() == t.pieces() - 1 && !short.get(t.pieces() - 1)
     }
 }
@@ -82,7 +82,7 @@ test "a link under the download folder is never followed" {
         std.sys.Fs.symlink("$outside/b", "$root/t/b")?
         assert write_is_unsafe(root, t, 1, data.view_of()[16..32])?
         assert std.sys.Fs.read("$outside/b")? == [1, 2, 3]
-        let refused = try { check(root, t)?; false } catch { Unsafe { .. } => true, _ => ? }
+        let refused = try { check(root, t, Bitfield.new(t.pieces()))?; false } catch { Unsafe { .. } => true, _ => ? }
         assert refused
     }
 }
