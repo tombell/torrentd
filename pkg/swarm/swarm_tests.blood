@@ -1,0 +1,169 @@
+namespace swarm
+
+const PIECE: u64 = 40000
+
+fn new_swarm(pieces: u64, seed: u64) -> Swarm {
+    Swarm.new(PIECE, pieces * PIECE - 100, storage.Bitfield.new(pieces), seed)
+}
+
+fn all_of(pieces: u64) -> Vec<u8> {
+    let b = storage.Bitfield.new(pieces)
+    for i in 0..pieces { b.set(i) }
+    b.as_bytes().to_vec()
+}
+
+fn seeder(mut s: Swarm) -> u64 {
+    let id = s.add_peer()
+    assert s.on_bitfield(id, all_of(s.held().len()))
+    s.on_choke(id, false)
+    id
+}
+
+fn block(r: wire.Request) -> Vec<u8> { Vec.filled(r.len, (r.piece + 1).to_u8()) }
+
+test "the rarest piece is fetched first, and only from a peer that has it" {
+    let s = new_swarm(3, 1)
+    let a = seeder(mut s)
+    let b = s.add_peer()
+    s.on_have(b, 0)
+    s.on_have(b, 1)
+    s.on_choke(b, false)
+    let asks: Vec<wire.Request> = []
+    s.fill(a, 0, mut asks)
+    assert asks[0].piece == 2
+    // Everything is asked of `a` already, so `b` only repeats what it has.
+    let more: Vec<wire.Request> = []
+    s.fill(b, 0, mut more)
+    for r in more { assert r.piece != 2 }
+}
+
+test "a choke or a lost peer frees its blocks for others" {
+    let s = new_swarm(2, 1)
+    let a = seeder(mut s)
+    let b = seeder(mut s)
+    let first: Vec<wire.Request> = []
+    s.fill(a, 0, mut first)
+    assert first.len() == 6
+    s.remove_peer(a)
+    let second: Vec<wire.Request> = []
+    s.fill(b, 0, mut second)
+    assert second.len() == 6
+    s.on_choke(b, true)
+    let third: Vec<wire.Request> = []
+    s.fill(b, 0, mut third)
+    assert third.is_empty()
+}
+
+test "blocks nobody asked for are ignored" {
+    let some: Vec<u8> = Vec.filled(16384, 1)
+    let s = new_swarm(2, 1)
+    let a = seeder(mut s)
+    let none: Vec<(u64, wire.Request)> = []
+    assert s.on_block(a, 0, 0, some, 0, mut none) is .Ignored
+    let asks: Vec<wire.Request> = []
+    s.fill(a, 0, mut asks)
+    assert s.on_block(a, 999, 0, some, 0, mut none) is .Ignored
+    assert s.on_block(a, asks[0].piece, 1, some, 0, mut none) is .Ignored
+    assert s.on_block(a, asks[0].piece, 0, [], 0, mut none) is .Ignored
+}
+
+test "a bitfield of the wrong size or with stray bits is refused" {
+    let s = new_swarm(10, 1)
+    let a = s.add_peer()
+    assert !s.on_bitfield(a, [255])
+    assert !s.on_bitfield(a, [255, 255])
+    assert s.on_bitfield(a, [255, 192])
+    assert !s.on_have(a, 10)
+}
+
+test "a sole sender of bad data is dropped, and the piece is fetched again" {
+    let s = new_swarm(1, 1)
+    let a = seeder(mut s)
+    let asks: Vec<wire.Request> = []
+    let none: Vec<(u64, wire.Request)> = []
+    s.fill(a, 0, mut asks)
+    let last = Block.Ignored
+    for r in asks { last = s.on_block(a, r.piece, r.begin, block(r), 0, mut none) }
+    assert last is .Finished { .. }
+    assert s.on_bad(0, std.bytes.Bytes.new()) == [a]
+    assert !s.is_done()
+    let again: Vec<wire.Request> = []
+    s.fill(a, 0, mut again)
+    assert again.len() == asks.len()
+}
+
+test "only the peer that spoiled a shared piece is blamed, and its other blocks are forgotten" {
+    let s = new_swarm(2, 1)
+    let good = seeder(mut s)
+    let bad = seeder(mut s)
+    let asks: Vec<wire.Request> = []
+    let none: Vec<(u64, wire.Request)> = []
+    s.fill(bad, 0, mut asks)
+    let junk: Vec<u8> = Vec.filled(wire.BLOCK, 99)
+    // `bad` spoils the first block of both pieces, then chokes and leaves the rest to `good`.
+    for r in asks { if r.begin == 0 { assert s.on_block(bad, r.piece, 0, junk, 0, mut none) is .Kept } }
+    s.on_choke(bad, true)
+    let first = asks[0].piece
+    let rest: Vec<wire.Request> = []
+    s.fill(good, 0, mut rest)
+    let send = Block.Ignored
+    for r in rest { if r.piece == first { send = s.on_block(good, r.piece, r.begin, block(r), 0, mut none) } }
+    assert send is .Finished { .. }
+    if send is .Finished { data, .. } { assert s.on_bad(first, data.clone()) == [] }
+    // Fetched again, whole and good, from `good`.
+    let again: Vec<wire.Request> = []
+    s.fill(good, 0, mut again)
+    for r in again { send = s.on_block(good, r.piece, r.begin, block(r), 0, mut none) }
+    assert send is .Finished { .. }
+    assert s.on_good(first) == [bad]
+    // The spoiled block of the other piece must be asked for again.
+    let more: Vec<wire.Request> = []
+    s.fill(good, 0, mut more)
+    assert [r.begin for r in more] == [0]
+}
+
+test "any order of peers, chokes, losses and bad pieces still finishes" (seed: u64, mut t: std.Tape) {
+    let pieces = t.uint_span(1, 9)
+    let s = new_swarm(pieces, seed)
+    let asks: Vec<Vec<wire.Request>> = []
+    let done: Vec<bool> = Vec.filled(pieces, false)
+    for _ in 0..t.uint_span(1, 3) {
+        let _ = seeder(mut s)
+        asks.push([])
+    }
+    let bad = t.pick(4)
+    let step: u64 = 0
+    while !s.is_done() {
+        step += 1
+        assert step < 5000
+        let id = t.pick(asks.len())
+        let what = t.pick(12)
+        if what == 0 {
+            s.on_choke(id, true)
+            asks[id] = []
+            s.on_choke(id, false)
+        } else if what == 1 {
+            s.remove_peer(id)
+            asks[id] = []
+            assert seeder(mut s) == id
+        }
+        s.fill(id, step, mut asks[id])
+        assert asks[id].len() <= PIPELINE
+        if asks[id].is_empty() { continue }
+        let r = asks[id][t.pick(asks[id].len())]
+        asks[id] = [q for q in asks[id] if q != r]
+        let cancels: Vec<(u64, wire.Request)> = []
+        let outcome = s.on_block(id, r.piece, r.begin, block(r), step, mut cancels)
+        for (other, c) in cancels { asks[other] = [q for q in asks[other] if q != c] }
+        if outcome is .Finished { piece, data } {
+            assert !done[piece]
+            assert data.len() == size_of(s, piece)
+            for i in 0..data.len() / 1000 { assert data.view_of()[i * 1000] == (piece + 1).to_u8() }
+            let good = bad == 0
+            if !good { bad -= 1 }
+            done[piece] = good
+            let _ = if good { s.on_good(piece) } else { s.on_bad(piece, move data) }
+        }
+    }
+    assert s.left() == 0
+}

@@ -1,0 +1,322 @@
+/// One torrent's download: which blocks to ask which peer for, and what came back.
+///
+/// No sockets, clocks or files. The caller passes in what peers said and the time, sends the
+/// requests [[Swarm.fill]] picks, and has each finished piece checked before telling
+/// [[Swarm.on_checked]] the outcome. Peers are named by the slot [[Swarm.add_peer]] answers.
+namespace swarm
+
+/// Blocks asked of one peer at a time.
+pub const PIPELINE: u64 = 64
+/// The most bytes held in unfinished pieces, though one piece is always allowed.
+const MAX_PARTIAL: u64 = 67_108_864
+/// How many peers may be asked for one block once every piece left is under way.
+const ENDGAME_COPIES: u8 = 3
+/// The most rejected pieces kept to find out who spoiled them.
+const MAX_SUSPECTS: u64 = 4
+/// The sender of a block that hasn't come, or whose sender has left.
+const NOBODY: u64 = std.u64.MAX
+
+priv struct Peer {
+    used: bool = true
+    has: storage.Bitfield
+    choking: bool = true
+    inflight: Vec<wire.Request> = []
+    /// When this peer last sent a block, or was first asked for one.
+    fed_at: u64 = 0
+}
+
+priv struct Partial {
+    piece: u64
+    data: std.bytes.Bytes
+    /// How many peers each block is asked of, and whether it has come.
+    asked: Vec<u8>
+    got: Vec<bool>
+    left: u64
+    /// Which peer sent each block.
+    by: Vec<u64>
+    checking: bool = false
+    /// Peers whose block in an earlier, rejected copy differs from this one.
+    blamed: Vec<u64> = []
+}
+
+/// A rejected piece that several peers sent. The good copy will show whose blocks were bad.
+priv struct Suspect {
+    piece: u64
+    data: std.bytes.Bytes
+    by: Vec<u64>
+}
+
+pub struct Swarm {
+    priv piece_len: u64
+    priv total: u64
+    priv held: storage.Bitfield
+    /// How many connected peers have each piece.
+    priv copies: Vec<u32>
+    priv peers: Vec<Peer>
+    priv partials: Vec<Partial>
+    priv suspects: Vec<Suspect>
+    priv rng: std.rand.Rng
+}
+
+/// What a finished piece led to.
+pub enum Block {
+    /// Not asked for, or already here.
+    Ignored
+    Kept
+    /// The piece is whole and must be checked.
+    Finished { piece: u64, data: std.bytes.Bytes }
+}
+
+pub fn Swarm.new(piece_len: u64, total: u64, move held: storage.Bitfield, seed: u64) -> Swarm {
+    Swarm { piece_len, total, copies: Vec.filled(held.len(), 0), held, peers: [], partials: [], suspects: [], rng: std.rand.seeded(seed) }
+}
+
+pub fn Swarm.held(s: Swarm) -> view storage.Bitfield from { s } { s.held }
+pub fn Swarm.is_done(s: Swarm) -> bool { s.held.is_full() }
+
+priv fn size_of(s: Swarm, piece: u64) -> u64 { std.num.min(s.piece_len, s.total - piece * s.piece_len) }
+
+/// How many bytes are still missing, counting whole pieces only.
+pub fn Swarm.left(s: Swarm) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.held.len() { if !s.held.get(i) { n += size_of(s, i) } }
+    n
+}
+
+pub fn Swarm.add_peer(mut s: Swarm) -> u64 {
+    let fresh = Peer { has: storage.Bitfield.new(s.held.len()) }
+    for i in 0..s.peers.len() {
+        if !s.peers[i].used {
+            s.peers[i] = move fresh
+            // Blocks its predecessor sent must not count against it.
+            for p in mut s.partials {
+                p.by = [if b == i { NOBODY } else { b } for b in p.by]
+                p.blamed = [b for b in p.blamed if b != i]
+            }
+            for q in mut s.suspects { q.by = [if b == i { NOBODY } else { b } for b in q.by] }
+            return i
+        }
+    }
+    s.peers.push(move fresh)
+    s.peers.len() - 1
+}
+
+pub fn Swarm.remove_peer(mut s: Swarm, id: u64) {
+    release_all(mut s, id)
+    for i in 0..s.held.len() { if s.peers[id].has.get(i) { s.copies[i] -= 1 } }
+    s.peers[id].has = storage.Bitfield.new(s.held.len())
+    s.peers[id].used = false
+}
+
+priv fn partial_of(s: Swarm, piece: u64) -> Option<u64> {
+    for i in 0..s.partials.len() { if s.partials[i].piece == piece { return .Some(i) } }
+    .None
+}
+
+/// Gives back everything asked of `id`, for other peers to be asked.
+priv fn release_all(mut s: Swarm, id: u64) {
+    let dropped = std.mem.take(mut s.peers[id].inflight)
+    for r in dropped {
+        if partial_of(s, r.piece) is .Some(at) { s.partials[at].asked[r.begin / wire.BLOCK] -= 1 }
+    }
+}
+
+/// Takes a peer's whole bitfield. Answers `false` when it can't be this torrent's.
+pub fn Swarm.on_bitfield(mut s: Swarm, id: u64, bits: [u8]) -> bool {
+    if bits.len() != s.held.as_bytes().len() { return false }
+    let spare = bits.len() * 8 - s.held.len()
+    if bits[bits.len() - 1] & ((1u16 << spare.to_u16()) - 1).to_u8() != 0 { return false }
+    for i in 0..s.held.len() {
+        if bits[i / 8] & (128u8 >> (i % 8).to_u8()) != 0 { s.on_have(id, i) }
+    }
+    true
+}
+
+/// Notes that a peer has `piece`. Answers `false` for a piece that doesn't exist.
+pub fn Swarm.on_have(mut s: Swarm, id: u64, piece: u64) -> bool {
+    if piece >= s.held.len() { return false }
+    if !s.peers[id].has.get(piece) {
+        s.peers[id].has.set(piece)
+        s.copies[piece] += 1
+    }
+    true
+}
+
+/// A choking peer drops what it was asked for.
+pub fn Swarm.on_choke(mut s: Swarm, id: u64, choking: bool) {
+    s.peers[id].choking = choking
+    if choking { release_all(mut s, id) }
+}
+
+/// Whether a peer has any piece we lack.
+pub fn Swarm.wants(s: Swarm, id: u64) -> bool {
+    let theirs = s.peers[id].has.as_bytes()
+    let ours = s.held.as_bytes()
+    for i in 0..ours.len() { if theirs[i] & ~ours[i] != 0 { return true } }
+    false
+}
+
+/// Whether a peer has kept us waiting for a block for longer than `limit`.
+pub fn Swarm.is_stalled(s: Swarm, id: u64, now: u64, limit: u64) -> bool {
+    !s.peers[id].inflight.is_empty() && now - s.peers[id].fed_at > limit
+}
+
+/// The next block of `at` that at most `copies` peers were asked for and `id` wasn't.
+priv fn open_block(s: Swarm, at: u64, id: u64, copies: u8) -> Option<wire.Request> {
+    let p = s.partials[at]
+    if p.checking || !s.peers[id].has.get(p.piece) { return .None }
+    for b in 0..p.got.len() {
+        if !p.got[b] && p.asked[b] <= copies {
+            let begin = b * wire.BLOCK
+            let r = wire.Request { piece: p.piece, begin, len: std.num.min(wire.BLOCK, p.data.len() - begin) }
+            if copies == 0 || !s.peers[id].inflight.contains(r) { return .Some(r) }
+        }
+    }
+    .None
+}
+
+/// Starts the rarest piece that `id` has and nobody is fetching, breaking ties at random.
+priv fn start_piece(mut s: Swarm, id: u64) -> bool {
+    let busy: u64 = 0
+    for p in s.partials { busy += size_of(s, p.piece) }
+    let best: Option<u64> = .None
+    let ties: u64 = 0
+    for i in 0..s.held.len() {
+        if s.held.get(i) || !s.peers[id].has.get(i) || partial_of(s, i) is .Some(_) { continue }
+        let rarest = if best is .Some(b) { s.copies[b] } else { std.u32.MAX }
+        if s.copies[i] < rarest {
+            best = .Some(i)
+            ties = 1
+        } else if s.copies[i] == rarest {
+            ties += 1
+            if s.rng.below(ties) == 0 { best = .Some(i) }
+        }
+    }
+    let .Some(piece) = best else { return false }
+    let size = size_of(s, piece)
+    if busy > 0 && busy + size > MAX_PARTIAL { return false }
+    let blocks = (size + wire.BLOCK - 1) / wire.BLOCK
+    s.partials.push(Partial {
+        piece,
+        data: std.bytes.Bytes.zeroed(size),
+        asked: Vec.filled(blocks, 0),
+        got: Vec.filled(blocks, false),
+        by: Vec.filled(blocks, NOBODY),
+        left: blocks,
+    })
+    true
+}
+
+/// Whether every missing piece is under way.
+priv fn is_endgame(s: Swarm) -> bool { s.held.count() + s.partials.len() == s.held.len() }
+
+priv fn pick(mut s: Swarm, id: u64) -> Option<wire.Request> {
+    for at in 0..s.partials.len() {
+        if open_block(s, at, id, 0) is .Some(r) { return .Some(r) }
+    }
+    if start_piece(mut s, id) { return open_block(s, s.partials.len() - 1, id, 0) }
+    if is_endgame(s) {
+        for at in 0..s.partials.len() {
+            if open_block(s, at, id, ENDGAME_COPIES - 1) is .Some(r) { return .Some(r) }
+        }
+    }
+    .None
+}
+
+/// Appends the requests to send `id` now, keeping [[PIPELINE]] of them outstanding.
+pub fn Swarm.fill(mut s: Swarm, id: u64, now: u64, mut out: Vec<wire.Request>) {
+    if s.peers[id].choking { return }
+    while s.peers[id].inflight.len() < PIPELINE {
+        let .Some(r) = pick(mut s, id) else { return }
+        let .Some(at) = partial_of(s, r.piece) else { return }
+        s.partials[at].asked[r.begin / wire.BLOCK] += 1
+        if s.peers[id].inflight.is_empty() { s.peers[id].fed_at = now }
+        s.peers[id].inflight.push(r)
+        out.push(r)
+    }
+}
+
+/// Takes a block from `id`. In `cancels`, answers the other peers still asked for it.
+pub fn Swarm.on_block(mut s: Swarm, id: u64, piece: u64, begin: u64, data: [u8], now: u64, mut cancels: Vec<(u64, wire.Request)>) -> Block {
+    let r = wire.Request { piece, begin, len: data.len() }
+    let before = s.peers[id].inflight.len()
+    s.peers[id].inflight = [q for q in s.peers[id].inflight if q != r]
+    // Only what was asked for: this also proves the offsets are in range.
+    if s.peers[id].inflight.len() == before { return .Ignored }
+    s.peers[id].fed_at = now
+    let .Some(at) = partial_of(s, piece) else { return .Ignored }
+    let block = begin / wire.BLOCK
+    s.partials[at].asked[block] -= 1
+    if s.partials[at].got[block] { return .Ignored }
+    s.partials[at].data.copy_from_slice(begin, data, 0, data.len())
+    s.partials[at].got[block] = true
+    s.partials[at].left -= 1
+    s.partials[at].by[block] = id
+    if s.partials[at].asked[block] > 0 {
+        for other in 0..s.peers.len() {
+            if s.peers[other].inflight.contains(r) {
+                s.peers[other].inflight = [q for q in s.peers[other].inflight if q != r]
+                s.partials[at].asked[block] -= 1
+                cancels.push((other, r))
+            }
+        }
+    }
+    if s.partials[at].left > 0 { return .Kept }
+    s.partials[at].checking = true
+    for q in s.suspects {
+        if q.piece != piece { continue }
+        for b in 0..q.by.len() {
+            let from = b * wire.BLOCK
+            let to = std.num.min(from + wire.BLOCK, q.data.len())
+            if q.by[b] != NOBODY && q.data.view_of()[from..to] != s.partials[at].data.view_of()[from..to] {
+                s.partials[at].blamed.push(q.by[b])
+            }
+        }
+    }
+    .Finished { piece, data: std.mem.replace(mut s.partials[at].data, std.bytes.Bytes.new()) }
+}
+
+/// Forgets every unchecked block that `id` sent, so that it can't spoil more pieces.
+priv fn distrust(mut s: Swarm, id: u64) {
+    for p in mut s.partials {
+        if p.checking { continue }
+        for b in 0..p.by.len() {
+            if p.by[b] == id {
+                p.by[b] = NOBODY
+                p.got[b] = false
+                p.left += 1
+            }
+        }
+    }
+}
+
+/// Notes that a finished piece was good and is stored. Answers the peers now known to have sent
+/// bad data, for the caller to drop.
+pub fn Swarm.on_good(mut s: Swarm, piece: u64) -> Vec<u64> {
+    let .Some(at) = partial_of(s, piece) else { return [] }
+    let guilty: Vec<u64> = []
+    for id in s.partials[at].blamed { if s.peers[id].used && !guilty.contains(id) { guilty.push(id) } }
+    let _ = s.partials.try_remove(at)
+    s.suspects = [q.clone() for q in s.suspects if q.piece != piece]
+    s.held.set(piece)
+    for id in guilty { distrust(mut s, id) }
+    guilty
+}
+
+/// Notes that a finished piece, `data`, failed its check; it will be fetched again. A piece that
+/// one peer sent alone proves its guilt at once. Otherwise nobody is blamed until a good copy comes.
+pub fn Swarm.on_bad(mut s: Swarm, piece: u64, move data: std.bytes.Bytes) -> Vec<u64> {
+    let .Some(at) = partial_of(s, piece) else { return [] }
+    let by = s.partials[at].by.clone()
+    let _ = s.partials.try_remove(at)
+    let first = by[0]
+    let alone = for b in by { if b != first { break false } } else { true }
+    if alone {
+        if first == NOBODY || !s.peers[first].used { return [] }
+        distrust(mut s, first)
+        return [first]
+    }
+    if s.suspects.len() == MAX_SUSPECTS { let _ = s.suspects.try_remove(0) }
+    s.suspects.push(Suspect { piece, data, by })
+    []
+}

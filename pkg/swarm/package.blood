@@ -1,0 +1,4 @@
+Package {
+    name: "swarm"
+    deps: [Dep { name: "storage" }, Dep { name: "wire" }]
+}
