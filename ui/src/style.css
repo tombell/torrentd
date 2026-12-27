@@ -224,6 +224,9 @@ header {
   min-width: 9ch;
   text-align: right;
 }
+#room[data-gone="true"] dd {
+  color: var(--bad);
+}
 nav {
   display: flex;
   gap: 0.5rem;
@@ -787,6 +790,11 @@ dialog footer {
 dialog footer span {
   flex: 1;
 }
+#room-warning {
+  flex: 1 0 100%;
+  color: var(--wait);
+  font-size: 0.925rem;
+}
 .fields {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -874,7 +882,8 @@ dialog footer .plain:first-child {
     order: 3;
     width: 100%;
     margin: 0;
-    justify-content: space-between;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
     gap: 0.25rem 0.75rem;
   }
   #rates div {

@@ -94,10 +94,14 @@ function Trackers({ t, d }: { t: Torrent; d: Details }) {
         );
       })}
       <li>
-        <span>DHT and peer exchange</span>
+        <span>DHT</span>
         <span class="numbers">
           {d.dht ? "on" : d.private ? "off, this torrent is private" : "off"}
         </span>
+      </li>
+      <li>
+        <span>Peer exchange</span>
+        <span class="numbers">{d.private ? "off, this torrent is private" : "on"}</span>
       </li>
     </ul>
   );

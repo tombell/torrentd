@@ -84,8 +84,33 @@ priv fn adopt(hub: Hub, id: u64, slot: u64, gen: u32, info: [u8], w: Wanted) -> 
     }
 }
 
+/// How much room there is in `folder`, which needn't be made yet.
+fn measure(folder: str) -> Room needs { std.sys.Fs, native.System } {
+    let drive = ""
+    if folder.starts_with("/Volumes/") {
+        drive = "/Volumes/${folder.split("/")[2]}"
+        let .Ok(s) = (try std.sys.Fs.lstat(drive)) else { return Room { drive: "gone" } }
+        // The startup drive has a link there.
+        if s.kind != .Dir { drive = "" }
+    }
+    let path = folder.clone()
+    let found = native.drive_of(path)
+    while found is .None {
+        let up = std.path.parent(path) ?? { return Room {} }
+        if up == path { return Room {} }
+        path = up.clone()
+        found = native.drive_of(path)
+    }
+    let .Some(d) = found else { return Room {} }
+    // A folder left where the drive was: what's written there ends up on the startup drive.
+    let mount = std.text.lower(d.mount)
+    let own = std.text.lower(drive)
+    if !own.is_empty() && mount != own && !mount.starts_with("$own/") { return Room { drive: "gone" } }
+    Room { drive: "there", free: d.free / 1_000_000 * 1_000_000 }
+}
+
 /// Runs disk jobs until their channel closes.
-pub fn work_disk(hub: Hub) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+pub fn work_disk(hub: Hub) needs { native.System, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     while (try hub.disk.recv()) is .Ok(job) {
         let done = match move job {
             .Scan { id, content, skip, fresh, make } => {
@@ -122,6 +147,7 @@ pub fn work_disk(hub: Hub) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } 
                 save_nodes(hub.home, hub.dht.id, nodes) ?? ()
                 continue
             },
+            .Measure { folder } => Done.Measured { room: measure(folder) },
         }
         hub.report(move done)
     }

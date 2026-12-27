@@ -3,8 +3,9 @@ import { useEffect, useState } from "preact/hooks";
 import { add, getSettings, look, messageOf } from "./api.ts";
 import { Dialog } from "./dialog.tsx";
 import { FilePicker } from "./files.tsx";
+import { warningOf } from "./room.ts";
 import { sizeOf } from "./skip.ts";
-import type { Look } from "./types.ts";
+import type { Look, Room } from "./types.ts";
 
 export interface Offer {
   files: File[];
@@ -19,8 +20,10 @@ interface Read {
   skip: Set<number>;
 }
 
-const isEmpty = ({ found, skip }: Read) =>
-  found !== null && !sizeOf(found.files.filter((f) => !skip.has(f.index)));
+const bytesOf = (found: Look, skip: Set<number>) =>
+  sizeOf(found.files.filter((f) => !skip.has(f.index)));
+
+const isEmpty = ({ found, skip }: Read) => found !== null && !bytesOf(found, skip);
 
 interface ContentsProps {
   read: Read;
@@ -41,12 +44,15 @@ function Contents({ read: { file, found, why, skip }, open, quiet, onSkip }: Con
 
 interface Props {
   offer: Offer;
+  room: Room;
+  /** Bytes that the torrents already here still have to write. */
+  owed: number;
   onChange: (offer: Offer) => void;
   onClose: () => void;
 }
 
 /** `offer` lives in the app, as files and links may also be dropped or pasted on the page. */
-export function AddDialog({ offer, onChange, onClose }: Props) {
+export function AddDialog({ offer, room, owed, onChange, onClose }: Props) {
   const [base, setBase] = useState("");
   const [folder, setFolder] = useState("");
   const [paused, setPaused] = useState(false);
@@ -83,6 +89,9 @@ export function AddDialog({ offer, onChange, onClose }: Props) {
     };
   }, [picked]);
   const shown = read.filter((r) => picked.includes(r.file));
+
+  const need = shown.reduce((n, r) => n + (r.found ? bytesOf(r.found, r.skip) : 0), 0);
+  const warning = warningOf(room, need, owed);
 
   const submit = async () => {
     setBusy(true);
@@ -180,7 +189,13 @@ export function AddDialog({ offer, onChange, onClose }: Props) {
               <li key={e}>{e}</li>
             ))}
           </ul>
+          {/* In the footer, or it could be out of sight. */}
           <footer>
+            {warning && (
+              <p id="room-warning" role="status">
+                {warning}
+              </p>
+            )}
             <button type="button" data-close onClick={close}>
               Cancel
             </button>

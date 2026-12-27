@@ -69,6 +69,18 @@ export function SettingsDialog({ settings, onClose, onSignedOut, onKeys }: Props
             onInput={(e) => setTrackers(e.currentTarget.value)}
           />
           <p class="hint">Only add a tracker that accepts torrentd. Others may ban your account.</p>
+          <label class="check">
+            <input
+              id="dht"
+              type="checkbox"
+              checked={next.dht}
+              onChange={(e) => setNext({ ...next, dht: e.currentTarget.checked })}
+            />{" "}
+            Use the DHT
+          </label>
+          <p class="hint">
+            It finds more peers for public torrents. Private torrents never use it.
+          </p>
           <dl class="pairs" id="fixed">
             <div>
               <dt>Folder</dt>
@@ -76,13 +88,9 @@ export function SettingsDialog({ settings, onClose, onSignedOut, onKeys }: Props
                 <code>{settings.folder}</code>
               </dd>
             </div>
-            <div>
-              <dt>DHT</dt>
-              <dd>{settings.dht ? "On, for public torrents" : "Off"}</dd>
-            </div>
           </dl>
           <p class="hint">
-            To change these two, run <code>torrentd settings</code> on the machine it runs on.
+            To change it, run <code>torrentd settings folder</code> on the machine it runs on.
           </p>
           <p class="error" role="alert">
             {error}

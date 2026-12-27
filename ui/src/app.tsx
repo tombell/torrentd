@@ -7,7 +7,7 @@ import { type Group, type Sort, arrange, keepSort, loadSort } from "./arrange.ts
 import { useDaemon } from "./daemon.ts";
 import { Detail } from "./detail.tsx";
 import { useDrop } from "./drop.ts";
-import { isStopped, rate } from "./format.ts";
+import { isStopped, rate, size } from "./format.ts";
 import { KeysDialog, useKeys } from "./keys.tsx";
 import { List } from "./list.tsx";
 import { Login } from "./login.tsx";
@@ -30,7 +30,7 @@ const focusRow = (hash: string) =>
   document.querySelector<HTMLElement>(`#rows [data-hash="${hash}"] .name button`)?.focus();
 
 function Header({ snapshot, children }: { snapshot: Snapshot; children: ComponentChildren }) {
-  const { torrents, dht_nodes: nodes } = snapshot;
+  const { torrents, room, dht, dht_nodes: nodes } = snapshot;
   return (
     <header>
       <h1>torrentd</h1>
@@ -45,8 +45,12 @@ function Header({ snapshot, children }: { snapshot: Snapshot; children: Componen
         </div>
         <div>
           <dt>DHT</dt>
+          <dd>{dht ? `${nodes} ${nodes === 1 ? "node" : "nodes"}` : "off"}</dd>
+        </div>
+        <div id="room" data-gone={room.drive === "gone"}>
+          <dt>Free</dt>
           <dd>
-            {nodes} {nodes === 1 ? "node" : "nodes"}
+            {room.drive === "gone" ? "no drive" : room.drive === "there" ? size(room.free) : ""}
           </dd>
         </div>
       </dl>
@@ -203,7 +207,13 @@ function Main({ snapshot, onSignedOut }: { snapshot: Snapshot; onSignedOut: () =
         )}
       </main>
       {open?.what === "add" && (
-        <AddDialog offer={open.offer} onChange={openAdd} onClose={closed("add")} />
+        <AddDialog
+          offer={open.offer}
+          room={snapshot.room}
+          owed={torrents.reduce((n, t) => n + t.left, 0)}
+          onChange={openAdd}
+          onClose={closed("add")}
+        />
       )}
       {open?.what === "remove" && (
         <RemoveDialog

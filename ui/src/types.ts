@@ -29,8 +29,17 @@ export interface Torrent {
   added: number;
 }
 
+/** The room for downloads. */
+export interface Room {
+  /** `gone` when it isn't connected. */
+  drive: "there" | "gone" | "unknown";
+  free: number;
+}
+
 export interface Snapshot {
   torrents: Torrent[];
+  room: Room;
+  dht: boolean;
   dht_nodes: number;
 }
 

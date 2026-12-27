@@ -37,6 +37,8 @@ const READ_AHEAD: u64 = 524_288
 const FIRST_AHEAD: u64 = 65_536
 /// The most bytes in unfinished pieces, over all torrents, though each may always have one piece.
 const MAX_UNFINISHED: u64 = 33_554_432
+/// How often to look how much room there is.
+const MEASURE_NS: u64 = 10 * SECOND
 /// How often memory we no longer use goes back to the system.
 const TIDY_NS: u64 = 30 * SECOND
 /// The longest block a peer may ask for.
@@ -243,9 +245,17 @@ priv struct Engine {
     /// Our node of the DHT, and its socket. Unused unless `dht_on`.
     node: dht.Dht
     udp: i32 = -1
-    dht_on: bool
+    dht_on: bool = false
+    /// Whether the user wants it on, and who we knew when it was last turned off.
+    dht_wanted: bool
+    old_nodes: Vec<std.sys.SocketAddr>
     join_at: u64 = 0
     save_nodes_at: u64 = 0
+    /// The download folder, its room, and whether a worker is finding that out.
+    folder: str
+    room: Room = Room {}
+    measuring: bool = false
+    measure_at: u64 = 0
     down: Bucket
     up: Bucket
     banned: Vec<std.sys.IpAddr> = []
@@ -640,8 +650,45 @@ priv fn on_datagrams(mut e: Engine, hub: Hub, now: u64) needs { std.sys.Net } {
     for f in found { if find_torrent(e, f.hash) is .Some(t) { learn(mut e, hub, t, f.peer, false) } }
 }
 
+/// Joins the DHT, by way of the nodes we knew.
+priv fn open_dht(mut e: Engine, hub: Hub, now: u64) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let udp = std.sys.bind_udp(std.sys.SocketAddr.from_ip(.V4(std.sys.Ipv4Addr.from_bits(if hub.policy.allow_local { 0x7f00_0001 } else { 0 })), e.port))?
+    std.sys.Net.set_nonblocking(udp, true) ?? ()
+    let fd = std.os.into_raw(move udp)
+    if (try std.sys.Poll.register(mut e.poll, fd, std.sys.Token { raw: DHT }, std.sys.Interest.of(.Readable))) is .Err(err) {
+        close_raw(fd)
+        fail err
+    }
+    e.udp = fd
+    e.dht_on = true
+    e.join_at = now
+    e.save_nodes_at = now + 120 * SECOND
+    for addr in std.mem.take(mut e.old_nodes) { meet(mut e, hub, addr, now) }
+    for t in mut e.torrents {
+        t.search_at = now
+        t.searches = 0
+    }
+}
+
+/// Leaves the DHT. Peers found through it stay.
+priv fn close_dht(mut e: Engine, hub: Hub, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if !e.dht_on { return }
+    std.sys.Poll.deregister(mut e.poll, e.udp) ?? ()
+    close_raw(e.udp)
+    e.udp = -1
+    e.dht_on = false
+    e.old_nodes = e.node.nodes()
+    if !e.old_nodes.is_empty() { hub.queue_disk(.SaveNodes { nodes: e.old_nodes.clone() }) }
+    e.node = dht.Dht.new(hub.dht.id, std.rand.below(std.u64.MAX) ?? 1, now)
+}
+
 /// Keeps our node going, and looks for peers of every torrent that may use it.
-priv fn tick_dht(mut e: Engine, hub: Hub, now: u64) needs { std.sys.Net } {
+priv fn tick_dht(mut e: Engine, hub: Hub, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    if e.dht_wanted && !e.dht_on && now >= e.join_at {
+        // Another program may have the port.
+        e.join_at = now + 30 * SECOND
+        open_dht(mut e, hub, now) ?? ()
+    }
     if !e.dht_on { return }
     let out: Vec<dht.Packet> = []
     e.node.tick(now, mut out)
@@ -976,7 +1023,7 @@ priv fn push_cancels(mut e: Engine, t: u64, cancels: Vec<(u64, wire.Request)>) {
 }
 
 /// Does what the web server asks.
-priv fn on_command(mut e: Engine, hub: Hub, move c: Command, now: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn on_command(mut e: Engine, hub: Hub, move c: Command, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     match move c {
         .Add { content, urls, skip, paused, added, known } => add_torrent(mut e, hub, move content, move urls, move skip, paused, added, known),
         .Fetch { wanted, paused, added } => add_magnet(mut e, move wanted, paused, added),
@@ -1017,7 +1064,17 @@ priv fn on_command(mut e: Engine, hub: Hub, move c: Command, now: u64) needs { s
                 drop_torrent_conns(mut e, t, now)
             }
         },
-        .Limit { limits } => {
+        .Apply { limits, dht, folder } => {
+            if dht != e.dht_wanted {
+                e.dht_wanted = dht
+                e.join_at = now
+                if !dht { close_dht(mut e, hub, now) }
+            }
+            if folder != e.folder {
+                e.folder = folder.clone()
+                e.room = Room {}
+            }
+            e.measure_at = now
             e.down.rate = limits.down
             e.up.rate = limits.up
             e.max_conns = limits.peers
@@ -1187,7 +1244,7 @@ priv fn ban(mut e: Engine, t: u64, guilty: Vec<u64>, now: u64) needs { std.sys.N
 }
 
 /// Takes in commands and worker results.
-priv fn on_messages(mut e: Engine, hub: Hub, now: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn on_messages(mut e: Engine, hub: Hub, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     while hub.commands.try_recv() is .Ok(c) { on_command(mut e, hub, move c, now) }
     while hub.done.try_recv() is .Ok(done) {
         if done.disk_torrent() is .Some(t) {
@@ -1244,6 +1301,10 @@ priv fn on_messages(mut e: Engine, hub: Hub, now: u64) needs { std.sys.Net, std.
                     let guilty: Vec<u64> = [e.conns[slot].peer]
                     ban(mut e, id, guilty, now)
                 }
+            },
+            .Measured { room } => {
+                e.measuring = false
+                e.room = room.clone()
             },
             .NodesFound { nodes } => for addr in nodes { meet(mut e, hub, addr, now) },
             .Announced { id, event, reply } => on_reply(mut e, hub, id, event, reply, now),
@@ -1349,6 +1410,12 @@ priv fn on_tick(mut e: Engine, hub: Hub, now: u64) needs { std.sys.Net, std.sys.
         }
     }
     tick_dht(mut e, hub, now)
+    // One at a time: a drive that hangs must not take every worker.
+    if now >= e.measure_at && !e.measuring {
+        e.measuring = true
+        e.measure_at = now + MEASURE_NS
+        hub.queue_disk(.Measure { folder: e.folder.clone() })
+    }
     for t in 0..e.torrents.len() {
         let tor = e.torrents[t]
         let due = !tor.asking && !tor.urls.is_empty() && now >= tor.ask_at
@@ -1443,7 +1510,7 @@ priv fn view_of(e: Engine) -> Snapshot {
             added: tor.added,
         })
     }
-    Snapshot { torrents: out, dht_nodes: if e.dht_on { e.node.len() } else { 0 }, max_turn_us: e.max_turn_us }
+    Snapshot { torrents: out, room: e.room.clone(), dht: e.dht_on, dht_nodes: if e.dht_on { e.node.len() } else { 0 }, max_turn_us: e.max_turn_us }
 }
 
 /// Publishes the state when it changed, to readers of the hub and to open live-update streams.
@@ -1464,7 +1531,7 @@ priv fn publish(mut e: Engine, hub: Hub, web: http.ServerHandle, now: u64) needs
 
 /// Saves everything, tells every tracker that knows of us that we're leaving, and waits briefly for
 /// both.
-priv fn say_goodbye(mut e: Engine, hub: Hub, mut events: Vec<std.sys.PollEvent>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+priv fn say_goodbye(mut e: Engine, hub: Hub, mut events: Vec<std.sys.PollEvent>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
     for slot in 0..e.conns.len() { drop_conn(mut e, slot, false, std.sys.Clock.now()) }
     let until = std.sys.Clock.now() + GOODBYE_NS
     let leaving: Vec<u64> = [t for t in 0..e.torrents.len() if e.torrents[t].announced && e.torrents[t].event != .Stopped]
@@ -1509,7 +1576,7 @@ pub fn run_engine(port: u16, until_done: bool, hub: Hub, web: http.ServerHandle)
     defer std.sys.Net.close_quiet(move v6)
     let e = Engine {
         poll: std.sys.Poll.open()?, peer_id: new_peer_id(), port, seeding: !until_done, seed: std.rand.below(std.u64.MAX) ?? 1,
-        node: dht.Dht.new(hub.dht.id, std.rand.below(std.u64.MAX) ?? 1, std.sys.Clock.now()), dht_on: hub.dht.on, save_nodes_at: std.sys.Clock.now() + 120 * SECOND,
+        node: dht.Dht.new(hub.dht.id, std.rand.below(std.u64.MAX) ?? 1, std.sys.Clock.now()), dht_wanted: hub.dht.on, old_nodes: hub.dht.nodes.clone(), folder: hub.folder.clone(),
         max_conns: hub.limits.peers, down: Bucket { rate: hub.limits.down }, up: Bucket { rate: hub.limits.up }, ticked_at: std.sys.Clock.now(),
     }
     defer {
@@ -1517,13 +1584,7 @@ pub fn run_engine(port: u16, until_done: bool, hub: Hub, web: http.ServerHandle)
     }
     std.sys.Poll.register_fd(mut e.poll, v4.borrow(), std.sys.Token { raw: LISTEN }, std.sys.Interest.of(.Readable))?
     std.sys.Poll.register_fd(mut e.poll, v6.borrow(), std.sys.Token { raw: LISTEN6 }, std.sys.Interest.of(.Readable))?
-    if e.dht_on {
-        let udp = std.sys.bind_udp(std.sys.SocketAddr.from_ip(.V4(std.sys.Ipv4Addr.from_bits(if local { 0x7f00_0001 } else { 0 })), port))?
-        std.sys.Net.set_nonblocking(udp, true) ?? ()
-        e.udp = std.os.into_raw(move udp)
-        std.sys.Poll.register(mut e.poll, e.udp, std.sys.Token { raw: DHT }, std.sys.Interest.of(.Readable))?
-        for addr in hub.dht.nodes { meet(mut e, hub, addr, std.sys.Clock.now()) }
-    }
+    if e.dht_wanted { open_dht(mut e, hub, std.sys.Clock.now())? }
     hub.install_waker(e.poll.waker(WAKE)?)
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
     while !hub.stop.load(std.sync.Ordering.Acquire) {

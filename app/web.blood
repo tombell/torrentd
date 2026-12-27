@@ -234,13 +234,13 @@ priv fn on_change(f: Front, hub: Hub, req: http.Request) -> http.Response needs 
     let next = std.json.decode<Settings>(body) ?? { return refuse(400, "Those settings aren't valid.") }
     let old = f.settings.with { mut s => s.clone() }
     if !(who(f, req) is .Owner) {
-        let same = Settings { max_down: old.max_down, max_up: old.max_up, max_peers: old.max_peers, private_trackers: old.private_trackers.clone(), ..next.clone() }
+        let same = Settings { max_down: old.max_down, max_up: old.max_up, max_peers: old.max_peers, dht: old.dht, private_trackers: old.private_trackers.clone(), ..next.clone() }
         if same != old { return refuse(403, "Change that one with the torrentd command, on the machine itself.") }
     }
     if (try next.check()) is .Err(e) { return refuse(400, e.why) }
     save_settings(hub.home, next) ?? { return refuse(500, "Can't save the settings.") }
     f.settings.with { mut s => s = next.clone() }
-    hub.command(.Limit { limits: next.limits() })
+    hub.command(.Apply { limits: next.limits(), dht: next.dht, folder: next.folder.clone() })
     http.Response.json(200, next)
 }
 

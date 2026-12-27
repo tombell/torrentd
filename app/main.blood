@@ -57,7 +57,7 @@ pub fn run(home: str, job: Job, allow_local: bool) -> Snapshot needs { std.sys.H
     // Opened before any thread starts, so every thread inherits the signal mask on Linux.
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals) ?? ()
-    let hub = Hub.new(policy.clone(), settings.limits(), load_nodes(home, settings), home)
+    let hub = Hub.new(policy.clone(), settings.limits(), load_nodes(home, settings), home, settings.folder)
     defer Hub.release(move hub)
     let front = Front.new(home, move settings, allow_local)?
     defer Front.release(move front)

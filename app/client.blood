@@ -107,6 +107,7 @@ priv fn change(home: str, key: str, value: str) -> str needs { std.sys.Env, std.
         "dht" => {
             if value != "on" && value != "off" { fail Wrong { why: "dht is on or off" } }
             s.dht = value == "on"
+            live = true
         },
         "dht_nodes" => s.dht_nodes = move words,
         "folder" => { s.folder = std.path.resolve(value)?; live = true },

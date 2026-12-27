@@ -7,6 +7,7 @@ pub shareable extern service System {
     fn executable_path(@ptr mut path: [u8], @ptr mut size: [u32]) -> i32 = "_NSGetExecutablePath"
     // macOS only. Linux has `malloc_trim` instead.
     fn relieve(zone: u64, goal: u64) -> u64 = "malloc_zone_pressure_relief"
+    fn statfs(@ptr path: [u8], @ptr mut into: [u64]) -> i32 = "statfs"
 }
 
 /// The address in a `sockaddr` of `len` bytes, or `None` for a family other than IPv4 and IPv6.
@@ -34,6 +35,31 @@ pub fn peer_ip(fd: i32) -> Option<std.sys.IpAddr> needs { System } {
 /// Gives freed memory back to the system, which `free` alone puts off until others run short.
 /// Answers how many bytes.
 pub fn free_unused() -> u64 needs { System } { System.relieve(0, 0) }
+
+/// The drive a path is on.
+pub struct Drive {
+    /// Bytes that may still be written.
+    pub free: u64
+    /// Where it's mounted.
+    pub mount: str
+}
+
+/// The drive that `path` is on, or `None` when nothing is there.
+pub fn drive_of(path: str) -> Option<Drive> needs { System } {
+    let name = std.bytes.of_str(path)
+    name.push(0)
+    // macOS on Apple silicon: `struct statfs` takes 2168 bytes. The block size is the first 4, the
+    // blocks we may use are at 24, and the mount point's 1024 are at 88.
+    let raw: [u64; 512] = [0; 512]
+    if System.statfs(name.view_of(), mut raw[0..512]) != 0 { return .None }
+    let mount: Vec<u8> = []
+    for i in 88..1112 {
+        let b = ((raw[i / 8] >> (8 * (i % 8))) & 0xff).to_u8()
+        if b == 0 { break }
+        mount.push(b)
+    }
+    .Some(Drive { free: (raw[0] & 0xffff_ffff) * raw[3], mount: std.text.from_utf8_slice(mount) ?? "" })
+}
 
 /// The path this program was started from, which may be relative or a link.
 pub fn own_path() -> Option<str> needs { System } {

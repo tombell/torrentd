@@ -1,4 +1,4 @@
 Package {
     name: "native"
-    ffi: Ffi { symbols: ["getpeername", "_NSGetExecutablePath", "malloc_zone_pressure_relief"] }
+    ffi: Ffi { symbols: ["getpeername", "_NSGetExecutablePath", "malloc_zone_pressure_relief", "statfs"] }
 }

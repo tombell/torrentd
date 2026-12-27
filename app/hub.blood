@@ -54,6 +54,8 @@ pub enum DiskJob {
     /// Checks the `info` value that the peer on connection `slot`, `gen` sent, and makes it a torrent.
     Adopt { id: u64, slot: u64, gen: u32, info: Vec<u8>, wanted: Wanted }
     SaveNodes { nodes: Vec<std.sys.SocketAddr> }
+    /// Finds out how much room there is for downloads to `folder`.
+    Measure { folder: str }
 }
 
 /// What the web server asks of the engine. One for an unknown torrent does nothing.
@@ -71,7 +73,8 @@ pub enum Command {
     Remove { hash: [u8; 20], delete: bool }
     /// Leaves out the files in `skip`, and no others.
     Choose { hash: [u8; 20], skip: Vec<bool> }
-    Limit { limits: Limits }
+    /// Takes in changed settings: the limits, whether to use the DHT, and the download folder.
+    Apply { limits: Limits, dht: bool, folder: str }
     /// Answered in `Hub.answers`, with `ask` in it.
     Describe { hash: [u8; 20], ask: u64 }
 }
@@ -100,6 +103,7 @@ pub enum Done {
     /// What the peer sent isn't what the magnet link names.
     Unfit { id: u64, slot: u64, gen: u32 }
     NodesFound { nodes: Vec<std.sys.SocketAddr> }
+    Measured { room: Room }
     Announced { id: u64, event: tracker.Event, reply: Result<tracker.Reply, str> }
 }
 
@@ -118,6 +122,7 @@ pub fn Done.disk_torrent(d: Done) -> Option<u64> {
         .Unfit { id, .. } => .Some(id),
         .Announced { .. } => .None,
         .NodesFound { .. } => .None,
+        .Measured { .. } => .None,
     }
 }
 
@@ -196,10 +201,21 @@ pub struct TorrentView {
     pub added: u64
 }
 
+/// The room for downloads.
+@derive(std.Eq, std.Json, std.Show)
+pub struct Room {
+    /// `there`, `gone` for one that isn't connected, or `unknown`.
+    pub drive: str = "unknown"
+    /// Bytes free, in steps of a million.
+    pub free: u64 = 0
+}
+
 /// The engine's published state. Only the engine writes it.
 @derive(std.Eq, std.Json, std.Show)
 pub struct Snapshot {
     pub torrents: Vec<TorrentView> = []
+    pub room: Room = Room {}
+    pub dht: bool = false
     /// Nodes of the DHT we know, or 0 when it's off.
     pub dht_nodes: u64 = 0
     /// The longest the engine spent on one turn, outside `Poll.wait`.
@@ -222,6 +238,8 @@ pub struct Hub {
     pub dht: DhtStart
     /// The folder for what must survive a restart.
     pub home: str
+    /// The download folder at the start.
+    pub folder: str
     pub stop: Atomic<bool>
     pub commands: std.sync.Channel<Command>
     /// Descriptions the web server asked for.
@@ -233,12 +251,13 @@ pub struct Hub {
     pub waker: Mutex<Option<std.sys.Waker>>
 }
 
-pub fn Hub.new(move policy: Policy, limits: Limits, move dht: DhtStart, home: str) -> Hub {
+pub fn Hub.new(move policy: Policy, limits: Limits, move dht: DhtStart, home: str, folder: str) -> Hub {
     Hub {
         policy
         limits
         dht
         home: home.clone()
+        folder: folder.clone()
         stop: Atomic.new(false)
         commands: std.sync.Channel.unbounded()
         answers: std.sync.Channel.unbounded()
@@ -326,11 +345,12 @@ pub fn DiskJob.release(move j: DiskJob) {
         .Forget { content, .. } => Shared.release(move content),
         .Adopt { .. } => {},
         .SaveNodes { .. } => {},
+        .Measure { .. } => {},
     }
 }
 
 pub fn Hub.release(move h: Hub) {
-    let Hub { policy, limits: _, dht: _, home: _, stop, commands, answers, disk, trackers, done, snapshot, waker } = move h
+    let Hub { policy, limits: _, dht: _, home: _, folder: _, stop, commands, answers, disk, trackers, done, snapshot, waker } = move h
     let _ = move policy
     let _ = Atomic.into_inner(move stop)
     std.sync.Channel.release(move commands)

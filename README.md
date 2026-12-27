@@ -28,7 +28,7 @@ torrentd list
 torrentd pause NAME                   # also start, recheck, and remove [--delete-data]
 torrentd settings                     # show them all
 torrentd settings max_up 5000         # KiB a second
-torrentd settings dht off             # on by default, for public torrents only
+torrentd settings dht off             # on by default, for public torrents only; also in the web UI
 ```
 
 In the web UI you can also choose which files of a torrent to download, as you add it or later under Files. A magnet link added paused fetches its file list and stops there, so you can choose first.
@@ -62,7 +62,8 @@ Choices worth knowing:
 - A browser can't change the download folder, addresses or host names, and can only add torrents under the download folder. Otherwise the password alone would let someone write anywhere on the machine. The command line can, with a token from the home folder.
 - Memory is bounded over all torrents, not per torrent. Unfinished pieces share 32 MB, though each torrent may always have one. Sockets are read into one shared buffer, and an idle connection keeps none. Request and read-ahead windows start small and grow with a peer's speed.
 - macOS keeps freed memory in the process until others run short, so torrentd hands it back every 30 seconds.
-- `pkg/native` holds the only three C calls: who connected to a socket, where this program is, and giving freed memory back.
+- `pkg/native` holds the only four C calls: who connected to a socket, where this program is, how much room a drive has, and giving freed memory back.
+- When the drive with the download folder isn't connected, the header says so. A folder left behind where the drive was doesn't count as the drive, so the startup drive's room is never shown for it.
 
 ## Phases
 

@@ -1,0 +1,12 @@
+namespace torrentd
+
+test "room is told for a folder not made yet, and not for a drive that isn't connected" {
+    provide { std.sys.Host, native.System } {
+        let dir = std.test.TempDir.with_prefix("torrentd")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let here = measure(dir.path())
+        assert here.drive == "there" && here.free > 0
+        assert measure("${dir.path()}/not/made").drive == "there"
+        assert measure("/Volumes/torrentd has no such drive/x").drive == "gone"
+    }
+}
