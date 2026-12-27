@@ -69,7 +69,8 @@ function Main({ snapshot, onSignedOut }: { snapshot: Snapshot; onSignedOut: () =
   const selection = useSelection(shown);
   const one = torrents.find((t) => t.hash === picked);
 
-  const close = () => setOpen(null);
+  // A dialog tells that it closed a moment later, when another may be open.
+  const closed = (what: Open["what"]) => () => setOpen((now) => (now?.what === what ? null : now));
   const offerOf = () => (open?.what === "add" ? open.offer : NOTHING);
   const openAdd = (offer: Offer) => setOpen({ what: "add", offer });
   const hovering = useDrop(
@@ -201,23 +202,25 @@ function Main({ snapshot, onSignedOut }: { snapshot: Snapshot; onSignedOut: () =
           </section>
         )}
       </main>
-      {open?.what === "add" && <AddDialog offer={open.offer} onChange={openAdd} onClose={close} />}
+      {open?.what === "add" && (
+        <AddDialog offer={open.offer} onChange={openAdd} onClose={closed("add")} />
+      )}
       {open?.what === "remove" && (
         <RemoveDialog
           torrents={open.torrents}
           here={new Set(torrents.map((t) => t.hash))}
-          onClose={close}
+          onClose={closed("remove")}
         />
       )}
       {open?.what === "settings" && (
         <SettingsDialog
           settings={open.settings}
-          onClose={close}
+          onClose={closed("settings")}
           onSignedOut={onSignedOut}
           onKeys={() => setOpen({ what: "keys" })}
         />
       )}
-      {open?.what === "keys" && <KeysDialog onClose={close} />}
+      {open?.what === "keys" && <KeysDialog onClose={closed("keys")} />}
       {hovering && <p id="dropping">Drop to add</p>}
     </>
   );

@@ -1,11 +1,42 @@
 import { useEffect, useState } from "preact/hooks";
 
-import { add, getSettings, messageOf } from "./api.ts";
+import { add, getSettings, look, messageOf } from "./api.ts";
 import { Dialog } from "./dialog.tsx";
+import { FilePicker } from "./files.tsx";
+import { sizeOf } from "./skip.ts";
+import type { Look } from "./types.ts";
 
 export interface Offer {
   files: File[];
   links: string;
+}
+
+/** One torrent file that's about to be added: what it holds, or why it can't be read. */
+interface Read {
+  file: File;
+  found: Look | null;
+  why: string;
+  skip: Set<number>;
+}
+
+const isEmpty = ({ found, skip }: Read) =>
+  found !== null && !sizeOf(found.files.filter((f) => !skip.has(f.index)));
+
+interface ContentsProps {
+  read: Read;
+  open: boolean;
+  quiet: boolean;
+  onSkip: (skip: Set<number>) => void;
+}
+
+function Contents({ read: { file, found, why, skip }, open, quiet, onSkip }: ContentsProps) {
+  if (!found) return quiet ? null : <p class="error">{`${file.name}: ${why}`}</p>;
+  return (
+    <details class="contents" open={open}>
+      <summary>{found.name}</summary>
+      <FilePicker files={found.files} skip={skip} onSkip={onSkip} />
+    </details>
+  );
 }
 
 interface Props {
@@ -21,6 +52,7 @@ export function AddDialog({ offer, onChange, onClose }: Props) {
   const [paused, setPaused] = useState(false);
   const [errors, setErrors] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
+  const [read, setRead] = useState<Read[]>([]);
   const links = offer.links.split(/\s+/).filter(Boolean);
 
   useEffect(() => {
@@ -29,6 +61,28 @@ export function AddDialog({ offer, onChange, onClose }: Props) {
       (err: unknown) => setErrors([messageOf(err)]),
     );
   }, []);
+
+  const { files: picked } = offer;
+  useEffect(() => {
+    let live = true;
+    const readOne = async (file: File): Promise<Read> => {
+      const skip = new Set<number>();
+      try {
+        return { file, found: await look(file), why: "", skip };
+      } catch (err) {
+        return { file, found: null, why: messageOf(err), skip };
+      }
+    };
+    void Promise.all(picked.map(readOne)).then((all) => {
+      // What was chosen for a file that's still here stays.
+      if (live)
+        setRead((old) => all.map((r) => old.find((o) => o.file === r.file && o.found) ?? r));
+    });
+    return () => {
+      live = false;
+    };
+  }, [picked]);
+  const shown = read.filter((r) => picked.includes(r.file));
 
   const submit = async () => {
     setBusy(true);
@@ -40,7 +94,7 @@ export function AddDialog({ offer, onChange, onClose }: Props) {
         try {
           // One at a time, so that they're listed in order.
           // oxlint-disable-next-line no-await-in-loop
-          await add(one, folder.trim(), paused);
+          await add(one, folder.trim(), paused, read.find((r) => r.file === one)?.skip);
         } catch (err) {
           failed.push(one);
           why.push(`${nameOf(one)}: ${messageOf(err)}`);
@@ -73,6 +127,20 @@ export function AddDialog({ offer, onChange, onClose }: Props) {
                 "Choose .torrent files, or drop them on the page"}
             </span>
           </label>
+          {shown.map((r, i) => (
+            // The same file may be there twice.
+            // oxlint-disable-next-line react/no-array-index-key
+            <Contents
+              key={`${r.file.name} ${i}`}
+              read={r}
+              open={shown.length === 1}
+              // Adding it told why already.
+              quiet={errors.length > 0}
+              onSkip={(skip) =>
+                setRead((old) => old.map((o) => (o.file === r.file ? { ...o, skip } : o)))
+              }
+            />
+          ))}
           <label for="links">Magnet links, one per line</label>
           <textarea
             id="links"
@@ -103,6 +171,10 @@ export function AddDialog({ offer, onChange, onClose }: Props) {
             />{" "}
             Add paused
           </label>
+          <p class="hint">
+            A paused magnet link still gets its file list, so you can choose files before you start
+            it.
+          </p>
           <ul class="error" id="add-error" role="alert">
             {errors.map((e) => (
               <li key={e}>{e}</li>
@@ -115,7 +187,7 @@ export function AddDialog({ offer, onChange, onClose }: Props) {
             <button
               class="main"
               id="add-go"
-              disabled={busy || (!offer.files.length && !links.length)}
+              disabled={busy || (!picked.length && !links.length) || shown.some(isEmpty)}
             >
               Add
             </button>

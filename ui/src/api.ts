@@ -1,4 +1,5 @@
-import type { Detail, Settings } from "./types.ts";
+import { rangesOf } from "./skip.ts";
+import type { Detail, Look, Settings } from "./types.ts";
 
 let csrf = "";
 let signedOut = () => {};
@@ -53,11 +54,21 @@ export const act = (hash: string, verb: "start" | "pause" | "recheck") =>
   call<null>("POST", `/api/torrents/${hash}/${verb}`);
 export const remove = (hash: string, data: boolean) =>
   call<null>("DELETE", `/api/torrents/${hash}?data=${data ? 1 : 0}`);
+/** Downloads the torrent's files but for those in `skip`. */
+export const chooseFiles = (hash: string, skip: Set<number>) =>
+  call<null>("POST", `/api/torrents/${hash}/files`, rangesOf(skip));
+/** Tells what a torrent file holds, without adding it. */
+export const look = (file: File) => call<Look>("POST", "/api/look", file);
 /** Adds a torrent file or a magnet link. */
-export const add = (what: File | string, folder: string, paused: boolean) =>
+export const add = (
+  what: File | string,
+  folder: string,
+  paused: boolean,
+  skip: Set<number> = new Set(),
+) =>
   call<{ hash: string }>(
     "POST",
-    `/api/torrents?paused=${paused ? 1 : 0}&folder=${encodeURIComponent(folder)}`,
+    `/api/torrents?paused=${paused ? 1 : 0}&folder=${encodeURIComponent(folder)}&skip=${rangesOf(skip)}`,
     what,
   );
 

@@ -31,6 +31,8 @@ torrentd settings max_up 5000         # KiB a second
 torrentd settings dht off             # on by default, for public torrents only
 ```
 
+In the web UI you can also choose which files of a torrent to download, as you add it or later under Files. A magnet link added paused fetches its file list and stops there, so you can choose first.
+
 `torrentd` alone lists every command. To open the web UI to other machines on a Tailscale network, set `web_address` to this machine's Tailscale address and `hosts` to its Tailscale name, then restart.
 
 Everything is kept in `~/Library/Application Support/torrentd`, or in `TORRENTD_HOME`. The folder must be private to you, as it holds torrents with passkeys, the password's hash, and the token the command line uses.
@@ -53,6 +55,8 @@ Choices worth knowing:
 - Trackers and peers on private networks are refused, so a torrent file can't make torrentd call services on your network. Each tracker name is resolved once, checked, and connected to at that exact address.
 - When a piece fails its check, the bad copy is kept until a good one arrives. Comparing them shows which peer sent bad blocks, so honest peers are never banned with it.
 - A plain struct shared between threads must not be marked `linear`: that stops it being `Shareable`. Its linear fields already make it impossible to drop.
+- Pieces are fetched and checked whole, so a skipped file can still appear on disk when it shares a piece with a wanted one. It holds only that part, though its size may read as the full one. Skipping a file never deletes anything.
+- Trackers are told what's missing of the whole torrent, skipped files included, and that a download completed only when every file is there.
 - State is saved every minute, on completion and on exit, after the data is flushed. At the next start, saved pieces are trusted only if every file's size and time still match; everything else is hashed again. So a crash or `kill -9` never loses a verified piece.
 - The web server answers only to host names it knows, which stops DNS rebinding. Browsers sign in with a password (Argon2id), and each change needs a token from the session.
 - A browser can't change the download folder, addresses or host names, and can only add torrents under the download folder. Otherwise the password alone would let someone write anywhere on the machine. The command line can, with a token from the home folder.

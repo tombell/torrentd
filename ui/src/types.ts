@@ -15,6 +15,7 @@ export interface Torrent {
   hash: string;
   state: State;
   error: string;
+  /** Bytes to download, without skipped files, and how many are missing. */
   total: number;
   left: number;
   downloaded: number;
@@ -34,9 +35,18 @@ export interface Snapshot {
 }
 
 export interface FileView {
+  /** Its place in the torrent. Some places hold padding, which isn't listed. */
+  index: number;
   path: string;
   len: number;
   done: number;
+  skipped: boolean;
+}
+
+/** What a torrent file holds. */
+export interface Look {
+  name: string;
+  files: FileView[];
 }
 
 export interface PeerView {
@@ -53,6 +63,8 @@ export interface Detail {
   pieces: number;
   piece_len: number;
   held: number;
+  /** Pieces that hold nothing but skipped files. */
+  skipped: number;
   /** How much is held of each equal share of the pieces, in percent. */
   map: number[];
   private: boolean;

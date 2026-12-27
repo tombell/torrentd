@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 
-import { act, messageOf } from "./api.ts";
+import { act, chooseFiles, messageOf } from "./api.ts";
 import { copy } from "./copy.ts";
 import { useDetail } from "./daemon.ts";
+import { FilePicker } from "./files.tsx";
 import {
   isLink,
   isStopped,
@@ -15,30 +16,45 @@ import {
   timeLeft,
 } from "./format.ts";
 import { PieceMap } from "./piece-map.tsx";
+import { sameFiles, sizeOf, skippedOf } from "./skip.ts";
 import { SpeedGraph } from "./speed-graph.tsx";
 import { Tabs } from "./tabs.tsx";
 import type { Detail as Details, FileView, PeerView, Torrent } from "./types.ts";
 
-const MAX_FILES = 500;
 // Readings the daemon keeps for the graph: MAX_SPEEDS in app/engine.blood.
 const MAX_SPEEDS = 120;
 
-function Files({ files }: { files: FileView[] }) {
+interface FilesProps {
+  files: FileView[];
+  /** What the user picked but didn't save yet. */
+  draft: Set<number> | null;
+  onDraft: (skip: Set<number> | null) => void;
+  onSave: (skip: Set<number>) => Promise<void>;
+}
+
+function Files({ files, draft, onDraft, onSave }: FilesProps) {
+  const [busy, setBusy] = useState(false);
   if (!files.length) return <p class="hint">No peer has sent the file list yet.</p>;
+  const saved = skippedOf(files);
+  const skip = draft ?? saved;
+  const none = !sizeOf(files.filter((f) => !skip.has(f.index)));
+  const save = async () => {
+    setBusy(true);
+    await onSave(skip);
+    setBusy(false);
+  };
   return (
-    <ul id="files">
-      {files.slice(0, MAX_FILES).map((f) => (
-        <li key={f.path}>
-          <span>{f.path}</span>
-          <span class="numbers">
-            {f.done === f.len
-              ? size(f.len)
-              : `${Math.floor((f.done * 100) / f.len)}% of ${size(f.len)}`}
-          </span>
-        </li>
-      ))}
-      {files.length > MAX_FILES && <li class="hint">and {files.length - MAX_FILES} more</li>}
-    </ul>
+    <FilePicker live files={files} skip={skip} onSkip={onDraft}>
+      {/* It keeps its room, so that the list stays put. */}
+      <span class="save" data-off={sameFiles(skip, saved)}>
+        <button class="plain" disabled={busy} onClick={() => onDraft(null)}>
+          Undo
+        </button>
+        <button id="save-files" class="main" disabled={busy || none} onClick={save}>
+          Save
+        </button>
+      </span>
+    </FilePicker>
   );
 }
 
@@ -91,8 +107,16 @@ function Trackers({ t, d }: { t: Torrent; d: Details }) {
 const EXACT = ["Folder", "Hash"];
 
 function Facts({ t, d }: { t: Torrent; d: Details }) {
+  const all = sizeOf(d.files);
   const facts: [string, string][] = [
-    ["Size", isLink(t) ? "Not known yet" : size(t.total)],
+    [
+      "Size",
+      isLink(t)
+        ? "Not known yet"
+        : d.files.some((f) => f.skipped)
+          ? `${size(t.total)} of ${size(all)}`
+          : size(t.total),
+    ],
     ["Downloaded", size(t.downloaded)],
     ["Uploaded", joined(size(t.uploaded), !isLink(t) && `ratio ${ratio(t)}`)],
     ["Folder", d.folder],
@@ -145,7 +169,8 @@ interface Props {
 }
 
 export function Detail({ t, takeFocus, onBack, onRemove }: Props) {
-  const d = useDetail(t.hash);
+  const [d, reload] = useDetail(t.hash);
+  const [draft, setDraft] = useState<Set<number> | null>(null);
   const [error, setError] = useState("");
   const name = useRef<HTMLHeadingElement>(null);
   // Only as it opens: later the user may have gone elsewhere.
@@ -159,12 +184,26 @@ export function Detail({ t, takeFocus, onBack, onRemove }: Props) {
       setError(messageOf(err));
     }
   };
+  const save = async (skip: Set<number>) => {
+    setError("");
+    try {
+      await chooseFiles(t.hash, skip);
+      await reload();
+      setDraft(null);
+    } catch (err) {
+      setError(messageOf(err));
+    }
+  };
   const gone = t.state === "removing";
   const link = isLink(t);
   const legend = link
     ? "torrentd is asking peers for this torrent's details. The download starts when one of them sends them."
     : d
-      ? `${d.held.toLocaleString()} of ${d.pieces.toLocaleString()} pieces, ${size(d.piece_len)} each`
+      ? joined(
+          `${d.held.toLocaleString()} of ${d.pieces.toLocaleString()} pieces`,
+          `${size(d.piece_len)} each`,
+          d.skipped > 0 && `${d.skipped.toLocaleString()} skipped`,
+        )
       : "";
   return (
     <article id="one" class={t.state}>
@@ -212,7 +251,7 @@ export function Detail({ t, takeFocus, onBack, onRemove }: Props) {
                 id: "files",
                 label: "Files",
                 count: d.files.length,
-                body: <Files files={d.files} />,
+                body: <Files files={d.files} draft={draft} onDraft={setDraft} onSave={save} />,
               },
               {
                 id: "peers",

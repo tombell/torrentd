@@ -70,8 +70,11 @@ export function useDaemon() {
   return { phase, offline, snapshot, signedIn, signedOut };
 }
 
-/** One torrent's details, asked for again and again while `hash` is on screen. */
-export function useDetail(hash: string): Detail | null {
+/**
+ * One torrent's details, asked for again and again while `hash` is on screen, and a function that
+ * asks for them at once.
+ */
+export function useDetail(hash: string): [Detail | null, () => Promise<void>] {
   const [found, setFound] = useState<{ hash: string; detail: Detail } | null>(null);
   useEffect(() => {
     let live = true;
@@ -91,5 +94,6 @@ export function useDetail(hash: string): Detail | null {
       clearTimeout(timer);
     };
   }, [hash]);
-  return found?.hash === hash ? found.detail : null;
+  const again = useCallback(async () => setFound({ hash, detail: await getDetail(hash) }), [hash]);
+  return [found?.hash === hash ? found.detail : null, again];
 }

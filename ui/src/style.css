@@ -672,7 +672,6 @@ td.up {
 .panel > .hint {
   padding: 0.6rem 0;
 }
-#files li,
 #peers li,
 #trackers li {
   display: grid;
@@ -682,10 +681,65 @@ td.up {
   border-bottom: 1px solid var(--rule);
   font-size: 0.925rem;
 }
-#files span:first-child {
+.files li {
+  border-bottom: 1px solid var(--rule);
+  font-size: 0.925rem;
+}
+.files label {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+.files li label {
+  padding: 0.4rem 0;
+}
+.files input {
+  flex: none;
+}
+.files .path {
+  flex: 1;
+  min-width: 0;
   overflow-wrap: anywhere;
 }
-#files .numbers,
+.files .numbers {
+  text-align: right;
+}
+[data-skipped="true"] .path {
+  color: var(--soft);
+}
+.choice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  min-height: 3.25rem;
+  border-bottom: 1px solid var(--rule);
+  color: var(--soft);
+  font-size: 0.925rem;
+}
+.save {
+  display: flex;
+  gap: 0.25rem;
+}
+.save[data-off="true"] {
+  visibility: hidden;
+}
+.more {
+  margin: 0.5rem 0 0 -0.85rem;
+}
+.contents summary {
+  cursor: pointer;
+  font-weight: 600;
+  padding: 0.4rem 0;
+  overflow-wrap: anywhere;
+}
+.contents .choice {
+  min-height: 2.5rem;
+}
+.contents ul {
+  max-height: 13rem;
+  overflow-y: auto;
+}
 #peers .numbers {
   text-align: right;
   align-self: center;
@@ -714,7 +768,7 @@ dialog form {
 dialog h2 {
   margin-bottom: 0.5rem;
 }
-dialog label:not(:first-of-type) {
+dialog form > label:not(:first-of-type) {
   margin-top: 0.45rem;
 }
 dialog footer {
@@ -722,7 +776,13 @@ dialog footer {
   justify-content: flex-end;
   flex-wrap: wrap;
   gap: 0.5rem;
-  margin-top: 1rem;
+  /* It stays in view when the rest is too tall. */
+  position: sticky;
+  bottom: -1.35rem;
+  /* A little wider, so that nothing shows beside it. */
+  margin: 0.25rem -4px -1.35rem;
+  padding: 0.75rem 4px 1.35rem;
+  background: var(--raised);
 }
 dialog footer span {
   flex: 1;
@@ -757,6 +817,7 @@ dialog footer span {
   text-align: center;
   cursor: pointer;
   overflow-wrap: anywhere;
+  position: relative;
 }
 .drop:focus-within,
 .drop:hover {
@@ -764,6 +825,8 @@ dialog footer span {
 }
 .drop input {
   position: absolute;
+  inset: 0;
+  width: 100%;
   opacity: 0;
   pointer-events: none;
 }
@@ -847,6 +910,9 @@ dialog footer .plain:first-child {
   /* There are no keys to press. */
   #open-keys {
     display: none;
+  }
+  .files li label {
+    min-height: 2.75rem;
   }
   dialog footer {
     gap: 0.35rem;
