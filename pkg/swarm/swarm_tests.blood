@@ -4,7 +4,7 @@ const PIECE: u64 = 40000
 const ROOMY: u64 = std.u64.MAX
 
 fn new_swarm(pieces: u64, seed: u64) -> Swarm {
-    Swarm.new(PIECE, pieces * PIECE - 100, storage.Bitfield.new(pieces), seed)
+    Swarm.new(PIECE, pieces * PIECE - 100, storage.Bitfield.new(pieces), storage.Bitfield.full(pieces), seed)
 }
 
 fn all_of(pieces: u64) -> Vec<u8> {
@@ -172,7 +172,42 @@ test "only the peer that spoiled a shared piece is blamed, and its other blocks 
     assert [r.begin for r in more] == [0]
 }
 
-test "any order of peers, chokes, losses and bad pieces still finishes" (seed: u64, mut t: std.Tape) {
+/// Only `pieces` of `len`.
+fn some_of(len: u64, pieces: Vec<u64>) -> storage.Bitfield {
+    let b = storage.Bitfield.new(len)
+    for i in pieces { b.set(i) }
+    b
+}
+
+test "pieces no longer wanted are given up, and asked for again once they are" {
+    let s = new_swarm(3, 1)
+    let a = seeder(mut s)
+    let asks: Vec<wire.Request> = []
+    let none: Vec<(u64, wire.Request)> = []
+    s.fill(a, 0, PIPELINE, ROOMY, mut asks)
+    let dropped = s.want(some_of(3, [1]))
+    assert !dropped.is_empty()
+    for (id, r) in dropped { assert id == a && r.piece != 1 }
+    assert s.size() == PIECE && s.left() == PIECE && s.lacking() == 3 * PIECE - 100
+    // One that crossed with our cancel.
+    let late = dropped[0].1
+    assert s.on_block(a, late.piece, late.begin, block(late), 0, mut none) is .Ignored
+    s.fill(a, 0, PIPELINE, ROOMY, mut asks)
+    let end = Block.Ignored
+    for r in asks { if r.piece == 1 && !(end is .Finished { .. }) { end = s.on_block(a, 1, r.begin, block(r), 0, mut none) } }
+    assert end is .Finished { piece: 1, .. }
+    let _ = s.on_good(1)
+    assert s.is_done() && !s.is_whole() && !s.wants(a)
+    let nothing: Vec<wire.Request> = []
+    s.fill(a, 0, PIPELINE, ROOMY, mut nothing)
+    assert nothing.is_empty()
+    assert s.want(storage.Bitfield.full(3)).is_empty()
+    assert !s.is_done() && s.wants(a)
+    s.fill(a, 0, PIPELINE, ROOMY, mut nothing)
+    assert !nothing.is_empty()
+}
+
+test "any order of peers, chokes, losses, bad pieces and changes of mind still finishes" (seed: u64, mut t: std.Tape) {
     let pieces = t.uint_span(1, 9)
     let s = new_swarm(pieces, seed)
     let asks: Vec<Vec<wire.Request>> = []
@@ -182,6 +217,7 @@ test "any order of peers, chokes, losses and bad pieces still finishes" (seed: u
         asks.push([])
     }
     let bad = t.pick(4)
+    let changes = t.pick(6)
     let step: u64 = 0
     while !s.is_done() {
         step += 1
@@ -197,7 +233,13 @@ test "any order of peers, chokes, losses and bad pieces still finishes" (seed: u
             asks[id] = []
             assert seeder(mut s) == id
         }
+        if what == 2 && changes > 0 {
+            changes -= 1
+            let wanted = some_of(pieces, [i for i in 0..pieces if t.pick(2) == 0])
+            for (other, r) in s.want(wanted) { asks[other] = [q for q in asks[other] if q != r] }
+        }
         s.fill(id, step * 5_000_000_000, PIPELINE, t.pick(3) * PIECE, mut asks[id])
+        for r in asks[id] { assert s.wanted.get(r.piece) }
         assert asks[id].len() <= PIPELINE
         if asks[id].is_empty() { continue }
         let r = asks[id][t.pick(asks[id].len())]
@@ -216,4 +258,5 @@ test "any order of peers, chokes, losses and bad pieces still finishes" (seed: u
         }
     }
     assert s.left() == 0
+    for i in 0..pieces { assert done[i] || !s.wanted.get(i) }
 }

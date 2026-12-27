@@ -55,6 +55,8 @@ pub struct Swarm {
     priv piece_len: u64
     priv total: u64
     priv held: storage.Bitfield
+    /// The pieces to fetch. Others may be held all the same.
+    priv wanted: storage.Bitfield
     /// How many connected peers have each piece.
     priv copies: Vec<u32>
     priv peers: Vec<Peer>
@@ -72,12 +74,26 @@ pub enum Block {
     Finished { piece: u64, data: std.bytes.Bytes }
 }
 
-pub fn Swarm.new(piece_len: u64, total: u64, move held: storage.Bitfield, seed: u64) -> Swarm {
-    Swarm { piece_len, total, copies: Vec.filled(held.len(), 0), held, peers: [], partials: [], suspects: [], rng: std.rand.seeded(seed) }
+pub fn Swarm.new(piece_len: u64, total: u64, move held: storage.Bitfield, move wanted: storage.Bitfield, seed: u64) -> Swarm
+    requires held.len() == wanted.len()
+{
+    Swarm { piece_len, total, copies: Vec.filled(held.len(), 0), held, wanted, peers: [], partials: [], suspects: [], rng: std.rand.seeded(seed) }
 }
 
 pub fn Swarm.held(s: Swarm) -> view storage.Bitfield from { s } { s.held }
-pub fn Swarm.is_done(s: Swarm) -> bool { s.held.is_full() }
+
+/// Whether every wanted piece is held.
+pub fn Swarm.is_done(s: Swarm) -> bool { !lacks(s, s.wanted) }
+
+/// Whether every piece is held, wanted or not.
+pub fn Swarm.is_whole(s: Swarm) -> bool { s.held.is_full() }
+
+/// Whether any piece in `set` is wanted and not held.
+priv fn lacks(s: Swarm, set: storage.Bitfield) -> bool {
+    let (theirs, ours, wanted) = (set.as_bytes(), s.held.as_bytes(), s.wanted.as_bytes())
+    for i in 0..ours.len() { if theirs[i] & wanted[i] & ~ours[i] != 0 { return true } }
+    false
+}
 
 priv fn size_of(s: Swarm, piece: u64) -> u64 { std.num.min(s.piece_len, s.total - piece * s.piece_len) }
 
@@ -88,11 +104,44 @@ pub fn Swarm.unfinished(s: Swarm) -> u64 {
     n
 }
 
-/// How many bytes are still missing, counting whole pieces only.
+/// How many bytes the wanted pieces take.
+pub fn Swarm.size(s: Swarm) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.wanted.len() { if s.wanted.get(i) { n += size_of(s, i) } }
+    n
+}
+
+/// How many wanted bytes are still missing, counting whole pieces only.
 pub fn Swarm.left(s: Swarm) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.held.len() { if s.wanted.get(i) && !s.held.get(i) { n += size_of(s, i) } }
+    n
+}
+
+/// How many bytes are still missing of the whole torrent, wanted or not.
+pub fn Swarm.lacking(s: Swarm) -> u64 {
     let n: u64 = 0
     for i in 0..s.held.len() { if !s.held.get(i) { n += size_of(s, i) } }
     n
+}
+
+/// Changes which pieces to fetch. Unfinished ones no longer wanted are given up, unless they're
+/// being checked. Answers what was asked for them, and of which peers.
+pub fn Swarm.want(mut s: Swarm, move wanted: storage.Bitfield) -> Vec<(u64, wire.Request)>
+    requires wanted.len() == s.held.len()
+{
+    s.wanted = move wanted
+    let at: u64 = 0
+    while at < s.partials.len() {
+        if s.partials[at].checking || s.wanted.get(s.partials[at].piece) { at += 1 } else { let _ = s.partials.try_remove(at) }
+    }
+    let out: Vec<(u64, wire.Request)> = []
+    for id in 0..s.peers.len() {
+        let kept: Vec<wire.Request> = []
+        for r in s.peers[id].inflight { if s.wanted.get(r.piece) { kept.push(r) } else { out.push((id, r)) } }
+        s.peers[id].inflight = move kept
+    }
+    out
 }
 
 pub fn Swarm.add_peer(mut s: Swarm) -> u64 {
@@ -166,13 +215,8 @@ pub fn Swarm.is_seed(s: Swarm, id: u64) -> bool { s.peers[id].has.is_full() }
 /// How many pieces a peer has.
 pub fn Swarm.count(s: Swarm, id: u64) -> u64 { s.peers[id].has.count() }
 
-/// Whether a peer has any piece we lack.
-pub fn Swarm.wants(s: Swarm, id: u64) -> bool {
-    let theirs = s.peers[id].has.as_bytes()
-    let ours = s.held.as_bytes()
-    for i in 0..ours.len() { if theirs[i] & ~ours[i] != 0 { return true } }
-    false
-}
+/// Whether a peer has any wanted piece we lack.
+pub fn Swarm.wants(s: Swarm, id: u64) -> bool { lacks(s, s.peers[id].has) }
 
 /// Whether a peer has kept us waiting for a block for longer than `limit`.
 pub fn Swarm.is_stalled(s: Swarm, id: u64, now: u64, limit: u64) -> bool {
@@ -214,7 +258,7 @@ priv fn start_piece(mut s: Swarm, id: u64, now: u64, room: u64) -> bool {
     let best: Option<u64> = .None
     let ties: u64 = 0
     for i in 0..s.held.len() {
-        if s.held.get(i) || !s.peers[id].has.get(i) || partial_of(s, i) is .Some(_) { continue }
+        if !s.wanted.get(i) || s.held.get(i) || !s.peers[id].has.get(i) || partial_of(s, i) is .Some(_) { continue }
         let rarest = if best is .Some(b) { s.copies[b] } else { std.u32.MAX }
         if s.copies[i] < rarest {
             best = .Some(i)
@@ -239,8 +283,14 @@ priv fn start_piece(mut s: Swarm, id: u64, now: u64, room: u64) -> bool {
     true
 }
 
-/// Whether every missing piece is under way.
-priv fn is_endgame(s: Swarm) -> bool { s.held.count() + s.partials.len() == s.held.len() }
+/// Whether every wanted piece that's missing is under way.
+priv fn is_endgame(s: Swarm) -> bool {
+    let missing: u64 = 0
+    for i in 0..s.held.len() { if s.wanted.get(i) && !s.held.get(i) { missing += 1 } }
+    let started: u64 = 0
+    for p in s.partials { if s.wanted.get(p.piece) { started += 1 } }
+    started == missing
+}
 
 priv fn pick(mut s: Swarm, id: u64, now: u64, room: u64) -> Option<wire.Request> {
     for at in 0..s.partials.len() {

@@ -18,11 +18,13 @@ pub struct Wanted {
     pub allowed: Vec<str>
     /// Whether to store the torrent for the next start.
     pub keep: bool
+    /// Whether to pause it once its details are here, so that its files can be chosen first.
+    pub hold: bool
 }
 
-pub fn want(policy: Policy, m: metainfo.Magnet, folder: str, keep: bool) -> Wanted fails { metainfo.Refused } {
+pub fn want(policy: Policy, m: metainfo.Magnet, folder: str, keep: bool, hold: bool) -> Wanted fails { metainfo.Refused } {
     let allowed = policy.magnet(m)?
-    Wanted { hash: m.info_hash, name: printable(m.name ?? std.enc.hex_str(m.info_hash)), folder: folder.clone(), trackers: m.trackers.clone(), allowed, keep }
+    Wanted { hash: m.info_hash, name: printable(m.name ?? std.enc.hex_str(m.info_hash)), folder: folder.clone(), trackers: m.trackers.clone(), allowed, keep, hold }
 }
 
 /// How the DHT starts: who we are, and who we knew.
@@ -38,7 +40,9 @@ pub struct DhtStart {
 pub enum DiskJob {
     /// Finds what's already on disk. Unless `fresh`, saved state is trusted where the files haven't
     /// changed since. With `make`, a folder that has gone missing is made again.
-    Scan { id: u64, content: Shared<Content>, fresh: bool, make: bool }
+    Scan { id: u64, content: Shared<Content>, skip: Vec<bool>, fresh: bool, make: bool }
+    /// Makes the empty files that aren't in `skip`, after the user chose others.
+    MakeEmpty { id: u64, content: Shared<Content>, skip: Vec<bool> }
     /// Checks a finished piece and stores it if it's good.
     Store { id: u64, content: Shared<Content>, piece: u64, data: std.bytes.Bytes }
     /// Reads a block for the peer on connection `slot`, `gen`.
@@ -56,7 +60,7 @@ pub enum DiskJob {
 pub enum Command {
     /// `urls` are the trackers it may use. `known` is for one that an earlier run had: if its folder
     /// is missing, its drive may just not be connected yet.
-    Add { content: Content, urls: Vec<str>, paused: bool, added: u64, known: bool }
+    Add { content: Content, urls: Vec<str>, skip: Vec<bool>, paused: bool, added: u64, known: bool }
     /// Finds the torrent that a magnet link names, then downloads it.
     Fetch { wanted: Wanted, paused: bool, added: u64 }
     /// Starts a paused torrent, and tries a failed one again.
@@ -65,6 +69,8 @@ pub enum Command {
     /// Hashes everything on disk again.
     Recheck { hash: [u8; 20] }
     Remove { hash: [u8; 20], delete: bool }
+    /// Leaves out the files in `skip`, and no others.
+    Choose { hash: [u8; 20], skip: Vec<bool> }
     Limit { limits: Limits }
     /// Answered in `Hub.answers`, with `ask` in it.
     Describe { hash: [u8; 20], ask: u64 }
@@ -81,6 +87,7 @@ pub enum TrackerJob {
 pub enum Done {
     /// The totals are from earlier runs.
     Scanned { id: u64, held: storage.Bitfield, uploaded: u64, downloaded: u64 }
+    MadeEmpty { id: u64 }
     Stored { id: u64, piece: u64 }
     /// The piece didn't match its hash. The data comes back to find out who spoiled it.
     Rejected { id: u64, piece: u64, data: std.bytes.Bytes }
@@ -100,6 +107,7 @@ pub enum Done {
 pub fn Done.disk_torrent(d: Done) -> Option<u64> {
     match d {
         .Scanned { id, .. } => .Some(id),
+        .MadeEmpty { id } => .Some(id),
         .Stored { id, .. } => .Some(id),
         .Rejected { id, .. } => .Some(id),
         .Read { id, .. } => .Some(id),
@@ -114,7 +122,14 @@ pub fn Done.disk_torrent(d: Done) -> Option<u64> {
 }
 
 @derive(std.Json)
-pub struct FileView { pub path: str, pub len: u64, pub done: u64 }
+pub struct FileView {
+    /// Its place in the torrent, which counts padding too.
+    pub index: u64
+    pub path: str
+    pub len: u64
+    pub done: u64
+    pub skipped: bool
+}
 
 @derive(std.Json)
 pub struct PeerView {
@@ -138,6 +153,8 @@ pub struct Detail {
     pub pieces: u64 = 0
     pub piece_len: u64 = 0
     pub held: u64 = 0
+    /// How many pieces hold nothing but skipped files.
+    pub skipped: u64 = 0
     /// How much is held of each equal share of the pieces, in percent.
     pub map: Vec<u8> = []
     pub private: bool = false
@@ -164,6 +181,7 @@ pub struct TorrentView {
     /// `fetching` (what a magnet link names), `checking`, `downloading`, `seeding`, `paused`, `done`, `failed` or `removing`.
     pub state: str
     pub error: str
+    /// Bytes to download, without skipped files, and how many are missing.
     pub total: u64
     pub left: u64
     /// Totals over all runs.
@@ -301,6 +319,7 @@ pub fn Hub.stop_workers(h: Hub) {
 pub fn DiskJob.release(move j: DiskJob) {
     match move j {
         .Scan { content, .. } => Shared.release(move content),
+        .MakeEmpty { content, .. } => Shared.release(move content),
         .Store { content, .. } => Shared.release(move content),
         .Read { content, .. } => Shared.release(move content),
         .Save { content, .. } => Shared.release(move content),

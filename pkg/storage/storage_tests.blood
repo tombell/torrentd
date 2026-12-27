@@ -34,7 +34,7 @@ test "blocks written in any order read back and check out" {
         let t = torrent_of(data)?
         assert check(root, t, Bitfield.new(t.pieces()))?.count() == 0
 
-        create_empty_files(root, t)?
+        create_empty_files(root, t, [])?
         for back in 0..t.pieces() {
             let piece = t.pieces() - 1 - back
             let size = t.piece_size(piece)
@@ -100,6 +100,21 @@ test "every range maps to file parts that cover it exactly" (_seed: u64, mut t: 
         at += s.len
     }
     assert at == piece * tor.piece_len + begin + len
+}
+
+test "a skipped file costs only the pieces no other file is in" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("torrentd")?
+        defer std.test.TempDir.close_quiet(move dir)
+        // `a/x`, `e` and the padding share piece 0; `b` has the other 3.
+        let t = torrent_of(padded(60))?
+        assert wanted_pieces(t, []).is_full()
+        assert wanted_pieces(t, [false, false, false, false]).is_full()
+        assert wanted_pieces(t, [true, false, false, false]).as_bytes().to_vec() == [0b0111_0000]
+        assert wanted_pieces(t, [false, false, false, true]).as_bytes().to_vec() == [0b1000_0000]
+        create_empty_files(dir.path(), t, [false, true, false, false])?
+        assert !std.sys.Fs.exists("${dir.path()}/t/e")?
+    }
 }
 
 test "a bitfield packs its first piece into the high bit" {

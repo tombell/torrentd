@@ -1,0 +1,24 @@
+namespace torrentd
+
+/// Files of 5, 0, 5 and 5 bytes.
+fn four_files() -> metainfo.Torrent fails { metainfo.Refused } {
+    metainfo.parse(std.bytes.of_str("d4:infod5:filesld6:lengthi5e4:pathl1:aeed6:lengthi0e4:pathl1:beed6:lengthi5e4:pathl1:ceed6:lengthi5e4:pathl1:deee4:name1:t12:piece lengthi16384e6:pieces20:aaaaaaaaaaaaaaaaaaaaee"))?
+}
+
+fn is_refused(text: str) -> bool fails { metainfo.Refused } {
+    let t = four_files()?
+    (try parse_skip(text, t)) is .Err(_)
+}
+
+test "skipped files are read as places and ranges" {
+    let t = four_files()?
+    assert parse_skip("", t)? == []
+    assert parse_skip("1", t)? == [false, true, false, false]
+    assert parse_skip("0-1,3", t)? == [true, true, false, true]
+}
+
+test "a choice that makes no sense, or leaves nothing to download, is refused" {
+    for text in ["4", "0-4", "2-1", "2,1", "1,1", "a", "1,", "-1", "1-2-3", "0-18446744073709551615", "0-3", "0,2-3"] {
+        assert is_refused(text)?
+    }
+}

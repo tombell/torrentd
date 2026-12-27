@@ -9,14 +9,25 @@ priv fn unsafe_file(id: u64, path: str) -> Done { .DiskFailed { id, why: "not a 
 
 priv fn gone(id: u64, root: str) -> Done { .DiskFailed { id, why: "the folder isn't there, or its drive isn't connected: $root" } }
 
-priv fn scan(hub: Hub, id: u64, c: Content, fresh: bool, make: bool) -> Done needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn scan(hub: Hub, id: u64, c: Content, skip: [bool], fresh: bool, make: bool) -> Done needs { std.sys.Fs, std.tasks.Tasks } {
     try {
         // A drive that isn't mounted looks like this. Making the folder would start over elsewhere.
         if !make && std.sys.Fs.exists(resume_path(hub.home, c))? && !std.sys.Fs.exists(c.root)? { return gone(id, c.root) }
         std.sys.Fs.make_dir_all(c.root)?
-        storage.create_empty_files(c.root, c.torrent)?
+        storage.create_empty_files(c.root, c.torrent, skip)?
         let found = find_held(hub.home, c, fresh)?
         .Scanned { id, held: found.held, uploaded: found.uploaded, downloaded: found.downloaded }
+    } catch {
+        std.sys.IoError { path, kind } => failed(id, std.sys.IoError { path, kind }),
+        storage.Unsafe { path } => unsafe_file(id, path),
+    }
+}
+
+priv fn make_empty(id: u64, c: Content, skip: [bool]) -> Done needs { std.sys.Fs } {
+    try {
+        if !std.sys.Fs.exists(c.root)? { return gone(id, c.root) }
+        storage.create_empty_files(c.root, c.torrent, skip)?
+        .MadeEmpty { id }
     } catch {
         std.sys.IoError { path, kind } => failed(id, std.sys.IoError { path, kind }),
         storage.Unsafe { path } => unsafe_file(id, path),
@@ -77,9 +88,13 @@ priv fn adopt(hub: Hub, id: u64, slot: u64, gen: u32, info: [u8], w: Wanted) -> 
 pub fn work_disk(hub: Hub) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     while (try hub.disk.recv()) is .Ok(job) {
         let done = match move job {
-            .Scan { id, content, fresh, make } => {
+            .Scan { id, content, skip, fresh, make } => {
                 defer Shared.release(move content)
-                content.with { c => scan(hub, id, c, fresh, make) }
+                content.with { c => scan(hub, id, c, skip, fresh, make) }
+            },
+            .MakeEmpty { id, content, skip } => {
+                defer Shared.release(move content)
+                content.with { c => make_empty(id, c, skip) }
             },
             .Store { id, content, piece, data } => {
                 defer Shared.release(move content)

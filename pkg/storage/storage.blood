@@ -45,6 +45,24 @@ pub fn spans(t: metainfo.Torrent, piece: u64, begin: u64, len: u64) -> Vec<Span>
     out
 }
 
+/// Whether `skip`, which has a place for each file or is empty to skip none, leaves out file `i`.
+pub fn is_skipped(skip: [bool], i: u64) -> bool { i < skip.len() && skip[i] }
+
+/// The pieces that hold any of the files not in `skip`. One shared with a skipped file counts, and so
+/// brings a part of that file along.
+pub fn wanted_pieces(t: metainfo.Torrent, skip: [bool]) -> Bitfield {
+    // Some pieces may hold nothing but padding, and a whole torrent has those too.
+    let all = for s in skip { if s { break false } } else { true }
+    if all { return Bitfield.full(t.pieces()) }
+    let out = Bitfield.new(t.pieces())
+    for i in 0..t.files.len() {
+        let f = t.files[i]
+        if f.len == 0 || f.pad || is_skipped(skip, i) { continue }
+        for p in f.offset / t.piece_len..=(f.offset + f.len - 1) / t.piece_len { out.set(p) }
+    }
+    out
+}
+
 /// The full path of `rel`, once every folder between `root` and it is a real folder. With `create`,
 /// missing folders are made.
 priv fn safe_path(root: str, rel: str, create: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError, Unsafe } {
@@ -139,10 +157,11 @@ priv fn stamp(root: str, path: str, flush: bool) -> Stamp needs { std.sys.Fs } f
     Stamp { len: s.len, modified_ns: s.modified.ns }
 }
 
-/// Makes the torrent's empty files, which no piece covers.
-pub fn create_empty_files(root: str, t: metainfo.Torrent) needs { std.sys.Fs } fails { std.sys.IoError, Unsafe } {
-    for f in t.files {
-        if f.len == 0 && !f.pad { std.sys.Fs.close_quiet(open_file(root, f.path, true)?) }
+/// Makes the torrent's empty files, which no piece covers, except those in `skip`.
+pub fn create_empty_files(root: str, t: metainfo.Torrent, skip: [bool]) needs { std.sys.Fs } fails { std.sys.IoError, Unsafe } {
+    for i in 0..t.files.len() {
+        let f = t.files[i]
+        if f.len == 0 && !f.pad && !is_skipped(skip, i) { std.sys.Fs.close_quiet(open_file(root, f.path, true)?) }
     }
 }
 

@@ -8,6 +8,10 @@ pub struct Choice {
     pub paused: bool = false
     /// When it was added, in seconds since 1970, or 0 for one stored before this was kept.
     pub added: u64 = 0
+    /// The files to leave out, as `parse_skip` reads them.
+    pub skip: str = ""
+    /// Whether to pause it once a magnet link's details are here. Only starting it after that ends this.
+    pub hold: bool = false
 }
 
 priv fn stored_path(home: str, hash: str, suffix: str) -> str { std.path.join(std.path.join(home, "torrents"), "$hash.$suffix") }
@@ -32,6 +36,11 @@ pub fn save_magnet(home: str, hash: str, link: str, c: Choice) needs { std.sys.F
 pub fn replace_magnet(home: str, hash: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.write_atomic(stored_path(home, hash, "torrent"), bytes)?
     std.sys.Fs.remove(stored_path(home, hash, "magnet")) ?? ()
+}
+
+/// The torrent stored under `hash`, or `None` while there's only a magnet link.
+pub fn load_stored(home: str, hash: str) -> Option<metainfo.Torrent> needs { std.sys.Fs } {
+    (try load(stored_path(home, hash, "torrent"))).ok()
 }
 
 /// Stores a torrent. The choice goes last: a torrent without one was never fully added.
@@ -63,13 +72,14 @@ pub fn load_torrents(hub: Hub, policy: Policy) needs { std.sys.Fs, std.sys.Stdio
             let magnet = stored_path(hub.home, hash, "magnet")
             if !std.sys.Fs.exists(stored_path(hub.home, hash, "torrent"))? && std.sys.Fs.exists(magnet)? {
                 let m = metainfo.parse_magnet(std.sys.Fs.read_regular_bounded(magnet, MAX_SETTINGS)?.to_str() ?? "")?
-                hub.command(.Fetch { wanted: want(policy, m, choice.folder, true)?, paused: choice.paused, added: choice.added })
+                hub.command(.Fetch { wanted: want(policy, m, choice.folder, true, choice.hold)?, paused: choice.paused, added: choice.added })
                 continue
             }
             let torrent = load(stored_path(hub.home, hash, "torrent"))?
             // A tracker may have been disallowed since. The engine then shows the torrent as refused.
             let urls = policy.trackers(torrent) ?? []
-            hub.command(.Add { content: Content { root: choice.folder.clone(), torrent }, urls, paused: choice.paused, added: choice.added, known: true })
+            let skip = parse_skip(choice.skip, torrent)?
+            hub.command(.Add { content: Content { root: choice.folder.clone(), torrent }, urls, skip, paused: choice.paused || choice.hold, added: choice.added, known: true })
         } catch {
             std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("torrentd: skipped $hash: $kind"),
             metainfo.Refused { why } => std.sys.Stdio.eprintln("torrentd: skipped $hash: $why"),

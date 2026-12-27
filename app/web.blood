@@ -18,6 +18,7 @@ const SETTINGS: u32 = 11
 const CHANGE: u32 = 12
 const CSS: u32 = 13
 const JS: u32 = 14
+const LOOK: u32 = 15
 
 const COOKIE: str = "torrentd"
 /// How long a request waits for the engine to describe a torrent.
@@ -31,6 +32,10 @@ priv struct SessionView { csrf: str }
 
 @derive(std.Json)
 priv struct Added { hash: str, name: str }
+
+/// What a torrent file holds.
+@derive(std.Json)
+priv struct Look { name: str, files: Vec<FileView> }
 
 /// What the web server needs besides the hub.
 pub struct Front {
@@ -124,21 +129,24 @@ priv fn on_add(f: Front, hub: Hub, req: http.Request) -> http.Response needs { s
         let link = std.text.from_utf8_slice(req.body_bytes()[0..std.num.min(req.body_bytes().len(), MAX_LINK + 1)]) ?? ""
         if link.starts_with("magnet:") {
             if link.len() > MAX_LINK { return refuse(422, "Refused: that link is too long") }
-            let wanted = want(policy, metainfo.parse_magnet(link.trim())?, folder, true)?
+            // Its details are fetched all the same, or there would be no files to choose from.
+            let wanted = want(policy, metainfo.parse_magnet(link.trim())?, folder, true, paused)?
             let hash = std.enc.hex_str(wanted.hash)
             if already(hub, hash) is .Some(no) { return no.clone() }
-            save_magnet(hub.home, hash, link.trim(), Choice { folder, paused, added })?
+            save_magnet(hub.home, hash, link.trim(), Choice { folder, added, hold: paused })?
             let name = wanted.name.clone()
-            hub.command(.Fetch { wanted, paused, added })
+            hub.command(.Fetch { wanted, paused: false, added })
             return http.Response.json(201, Added { hash, name })
         }
         let torrent = metainfo.parse(req.body_bytes().to_vec())?
         let urls = policy.trackers(torrent)?
         let hash = std.enc.hex_str(torrent.info_hash)
         if already(hub, hash) is .Some(no) { return no.clone() }
-        save_torrent(hub.home, hash, req.body_bytes(), Choice { folder: folder.clone(), paused, added })?
+        let text = query_value(req, "skip")
+        let skip = parse_skip(text, torrent)?
+        save_torrent(hub.home, hash, req.body_bytes(), Choice { folder: folder.clone(), paused, added, skip: text })?
         let name = printable(torrent.name)
-        hub.command(.Add { content: Content { root: folder, torrent }, urls, paused, added, known: false })
+        hub.command(.Add { content: Content { root: folder, torrent }, urls, skip, paused, added, known: false })
         http.Response.json(201, Added { hash, name })
     } catch {
         metainfo.Refused { why } => refuse(422, "Refused: $why"),
@@ -147,6 +155,17 @@ priv fn on_add(f: Front, hub: Hub, req: http.Request) -> http.Response needs { s
             refuse(500, "Can't store the torrent: $kind")
         },
     }
+}
+
+/// Describes a torrent file without adding it.
+priv fn on_look(f: Front, hub: Hub, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let policy = f.settings.with { mut s => s.policy(f.allow_local) }
+    try {
+        let t = metainfo.parse(req.body_bytes().to_vec())?
+        let _ = policy.trackers(t)?
+        if already(hub, std.enc.hex_str(t.info_hash)) is .Some(no) { return no.clone() }
+        http.Response.json(200, Look { name: printable(t.name), files: file_views(t, storage.Bitfield.new(t.pieces()), []) })
+    } catch { metainfo.Refused { why } => refuse(422, "Refused: $why") }
 }
 
 /// The torrent a request's path names, if the daemon has it.
@@ -167,11 +186,24 @@ priv fn on_act(hub: Hub, req: http.Request) -> http.Response needs { std.sys.Fs 
         hub.command(.Recheck { hash })
         return http.Response.no_content()
     }
+    if verb == "files" { return on_files(hub, req, text, hash) }
     if verb != "start" && verb != "pause" { return refuse(404, "No such action.") }
     let .Some(choice) = load_choice(hub.home, text) else { return refuse(404, "No such torrent.") }
     choice.paused = verb == "pause"
+    if !choice.paused && choice.hold && load_stored(hub.home, text) is .Some(_) { choice.hold = false }
     save_choice(hub.home, text, choice) ?? { return refuse(500, "Can't save that.") }
     hub.command(if choice.paused { .Pause { hash } } else { .Start { hash } })
+    http.Response.no_content()
+}
+
+/// Changes which files are left out.
+priv fn on_files(hub: Hub, req: http.Request, text: str, hash: [u8; 20]) -> http.Response needs { std.sys.Fs } {
+    let .Some(choice) = load_choice(hub.home, text) else { return refuse(404, "No such torrent.") }
+    let .Some(torrent) = load_stored(hub.home, text) else { return refuse(409, "No peer has sent the file list yet.") }
+    choice.skip = std.text.from_utf8_slice(req.body_bytes()) ?? "?"
+    let skip = try { parse_skip(choice.skip, torrent)? } catch { metainfo.Refused { why } => return refuse(422, "Refused: $why") }
+    save_choice(hub.home, text, choice) ?? { return refuse(500, "Can't save that.") }
+    hub.command(.Choose { hash, skip })
     http.Response.no_content()
 }
 
@@ -223,6 +255,7 @@ pub layer Web(f: view Front, hub: view Hub): http.Exchange needs { http.SseHub, 
         b.add(.Get, "/api/torrents", LIST)?
         b.add_stream(.Get, "/api/events", EVENTS)?
         b.add(.Post, "/api/torrents", ADD, http.RoutePolicy { max_body: .Some(metainfo.MAX_TORRENT_LEN) })?
+        b.add(.Post, "/api/look", LOOK, http.RoutePolicy { max_body: .Some(metainfo.MAX_TORRENT_LEN) })?
         b.add(.Get, "/api/torrents/{hash}", SHOW)?
         b.add(.Post, "/api/torrents/{hash}/{verb}", ACT)?
         b.add(.Delete, "/api/torrents/{hash}", REMOVE)?
@@ -256,6 +289,7 @@ pub layer Web(f: view Front, hub: view Hub): http.Exchange needs { http.SseHub, 
                 .Sse { head: http.ResponseHead.sse(), config: http.SseConfig { heartbeat_ms: 15000 } }
             },
             ADD => .Reply(on_add(f, hub, req)),
+            LOOK => .Reply(on_look(f, hub, req)),
             SHOW => .Reply(on_show(f, hub, req)),
             ACT => .Reply(on_act(hub, req)),
             REMOVE => .Reply(on_remove(hub, req)),

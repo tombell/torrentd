@@ -63,7 +63,7 @@ pub fn run(home: str, job: Job, allow_local: bool) -> Snapshot needs { std.sys.H
     defer Front.release(move front)
     match job {
         .Serve => load_torrents(hub, policy)?,
-        .Only { content, .. } => hub.command(.Add { content: content.clone(), urls: policy.trackers(content.torrent) ?? [], paused: false, added: 0, known: false }),
+        .Only { content, .. } => hub.command(.Add { content: content.clone(), urls: policy.trackers(content.torrent) ?? [], skip: [], paused: false, added: 0, known: false }),
         .Fetch { wanted, .. } => hub.command(.Fetch { wanted: wanted.clone(), paused: false, added: 0 }),
     }
 
@@ -116,7 +116,7 @@ const USAGE: str = """
 
     torrents, by the start of their name or hash:
       add FILE.torrent|MAGNET [FOLDER]
-                                    --paused: don't start it yet
+                                    --paused: don't download it yet
       list
       start, pause, recheck NAME
       remove NAME                   --delete-data: delete its files too
@@ -163,7 +163,7 @@ priv fn download(home: str, file: str, folder: str, o: Options) -> u8 needs { st
     let policy = load_settings(home)?.policy(o.allow_local)
     let root = std.path.resolve(folder)?
     let job = if file.starts_with("magnet:") {
-        Job.Fetch { wanted: want(policy, metainfo.parse_magnet(file)?, root, false)?, stay: o.seed }
+        Job.Fetch { wanted: want(policy, metainfo.parse_magnet(file)?, root, false, false)?, stay: o.seed }
     } else {
         let torrent = load(file)?
         let _ = policy.trackers(torrent)?

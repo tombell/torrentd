@@ -1,0 +1,48 @@
+/// Which files of a torrent to leave out, as the web UI sends it and as it's saved: the places of
+/// those files in the torrent, such as `0,4-9`, in order.
+namespace torrentd
+
+/// Longer than any sensible choice, and short enough to be read back at the next start.
+const MAX_SKIP: u64 = 524_288
+
+/// A place for each file, or nothing when all are wanted.
+pub fn parse_skip(text: str, t: metainfo.Torrent) -> Vec<bool> fails { metainfo.Refused } {
+    if text.is_empty() { return [] }
+    if text.len() > MAX_SKIP { fail metainfo.Refused { why: "that choice of files is too long" } }
+    let out: Vec<bool> = Vec.filled(t.files.len(), false)
+    let next: u64 = 0
+    for part in text.split(",") {
+        let ends = part.split("-")
+        let from = std.num.parse_u64(ends[0]) ?? std.u64.MAX
+        let to = if ends.len() == 1 { from } else { std.num.parse_u64(ends[1]) ?? std.u64.MAX }
+        // In order, so that no text makes this slow.
+        if ends.len() > 2 || from < next || to < from || to >= out.len() { fail metainfo.Refused { why: "that choice of files makes no sense" } }
+        for i in from..=to { out[i] = true }
+        next = to + 1
+    }
+    let any = for i in 0..out.len() {
+        if !out[i] && !t.files[i].pad && t.files[i].len > 0 { break true }
+    } else { false }
+    if !any { fail metainfo.Refused { why: "that leaves nothing to download" } }
+    out
+}
+
+/// The files of a torrent that people see, with how much of each is held.
+pub fn file_views(t: metainfo.Torrent, held: storage.Bitfield, skip: [bool]) -> Vec<FileView> {
+    let out: Vec<FileView> = []
+    for i in 0..t.files.len() {
+        let f = t.files[i]
+        if f.pad { continue }
+        // The bytes of each held piece that fall in this file.
+        let done: u64 = 0
+        if f.len > 0 {
+            for p in f.offset / t.piece_len..=(f.offset + f.len - 1) / t.piece_len {
+                if !held.get(p) { continue }
+                let from = std.num.max(p * t.piece_len, f.offset)
+                done += std.num.min(p * t.piece_len + t.piece_size(p), f.offset + f.len) - from
+            }
+        }
+        out.push(FileView { index: i, path: printable(f.path), len: f.len, done, skipped: storage.is_skipped(skip, i) })
+    }
+    out
+}
