@@ -255,6 +255,9 @@ test "any order of peers, chokes, losses, bad pieces and changes of mind still f
             if !good { bad -= 1 }
             done[piece] = good
             let _ = if good { s.on_good(piece) } else { s.on_bad(piece, move data) }
+            let left: u64 = 0
+            for i in 0..pieces { if s.wanted.get(i) && !done[i] { left += size_of(s, i) } }
+            assert s.left() == left
         }
     }
     assert s.left() == 0

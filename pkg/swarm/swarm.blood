@@ -57,6 +57,10 @@ pub struct Swarm {
     priv held: storage.Bitfield
     /// The pieces to fetch. Others may be held all the same.
     priv wanted: storage.Bitfield
+    /// The bytes in wanted pieces, and in those of them not held. Kept up to date, as they're read
+    /// several times a second and a torrent can have many thousands of pieces.
+    priv wanted_bytes: u64 = 0
+    priv missing_bytes: u64 = 0
     /// How many connected peers have each piece.
     priv copies: Vec<u32>
     priv peers: Vec<Peer>
@@ -77,7 +81,19 @@ pub enum Block {
 pub fn Swarm.new(piece_len: u64, total: u64, move held: storage.Bitfield, move wanted: storage.Bitfield, seed: u64) -> Swarm
     requires held.len() == wanted.len()
 {
-    Swarm { piece_len, total, copies: Vec.filled(held.len(), 0), held, wanted, peers: [], partials: [], suspects: [], rng: std.rand.seeded(seed) }
+    let s = Swarm { piece_len, total, copies: Vec.filled(held.len(), 0), held, wanted, peers: [], partials: [], suspects: [], rng: std.rand.seeded(seed) }
+    count_bytes(mut s)
+    s
+}
+
+priv fn count_bytes(mut s: Swarm) {
+    s.wanted_bytes = 0
+    s.missing_bytes = 0
+    for i in 0..s.wanted.len() {
+        if !s.wanted.get(i) { continue }
+        s.wanted_bytes += size_of(s, i)
+        if !s.held.get(i) { s.missing_bytes += size_of(s, i) }
+    }
 }
 
 pub fn Swarm.held(s: Swarm) -> view storage.Bitfield from { s } { s.held }
@@ -105,18 +121,10 @@ pub fn Swarm.unfinished(s: Swarm) -> u64 {
 }
 
 /// How many bytes the wanted pieces take.
-pub fn Swarm.size(s: Swarm) -> u64 {
-    let n: u64 = 0
-    for i in 0..s.wanted.len() { if s.wanted.get(i) { n += size_of(s, i) } }
-    n
-}
+pub fn Swarm.size(s: Swarm) -> u64 { s.wanted_bytes }
 
 /// How many wanted bytes are still missing, counting whole pieces only.
-pub fn Swarm.left(s: Swarm) -> u64 {
-    let n: u64 = 0
-    for i in 0..s.held.len() { if s.wanted.get(i) && !s.held.get(i) { n += size_of(s, i) } }
-    n
-}
+pub fn Swarm.left(s: Swarm) -> u64 { s.missing_bytes }
 
 /// How many bytes are still missing of the whole torrent, wanted or not.
 pub fn Swarm.lacking(s: Swarm) -> u64 {
@@ -131,6 +139,7 @@ pub fn Swarm.want(mut s: Swarm, move wanted: storage.Bitfield) -> Vec<(u64, wire
     requires wanted.len() == s.held.len()
 {
     s.wanted = move wanted
+    count_bytes(mut s)
     let at: u64 = 0
     while at < s.partials.len() {
         if s.partials[at].checking || s.wanted.get(s.partials[at].piece) { at += 1 } else { let _ = s.partials.try_remove(at) }
@@ -387,6 +396,7 @@ pub fn Swarm.on_good(mut s: Swarm, piece: u64) -> Vec<u64> {
     for id in s.partials[at].blamed { if s.peers[id].used && !guilty.contains(id) { guilty.push(id) } }
     let _ = s.partials.try_remove(at)
     s.suspects = [q.clone() for q in s.suspects if q.piece != piece]
+    if s.wanted.get(piece) && !s.held.get(piece) { s.missing_bytes -= size_of(s, piece) }
     s.held.set(piece)
     for id in guilty { distrust(mut s, id) }
     guilty
