@@ -35,6 +35,8 @@ In the web UI you can also choose which files of a torrent to download, as you a
 
 `torrentd` alone lists every command. To open the web UI to other machines on a Tailscale network, set `web_address` to this machine's Tailscale address and `hosts` to its Tailscale name, then restart.
 
+Peers can only connect to you if your router lets them. Settings in the web UI says whether any from outside has; if not, forward the peer port (51500, TCP and UDP) to this machine in your router.
+
 Everything is kept in `~/Library/Application Support/torrentd`, or in `TORRENTD_HOME`. The folder must be private to you, as it holds torrents with passkeys, the password's hash, and the token the command line uses.
 
 ## Design
@@ -62,7 +64,8 @@ Choices worth knowing:
 - A browser can't change the download folder, addresses or host names, and can only add torrents under the download folder. Otherwise the password alone would let someone write anywhere on the machine. The command line can, with a token from the home folder.
 - Memory is bounded over all torrents, not per torrent. Unfinished pieces share 32 MB, though each torrent may always have one. Sockets are read into one shared buffer, and an idle connection keeps none. Request and read-ahead windows start small and grow with a peer's speed.
 - macOS keeps freed memory in the process until others run short, so torrentd hands it back every 30 seconds.
-- `pkg/native` holds the only four C calls: who connected to a socket, where this program is, how much room a drive has, and giving freed memory back.
+- `pkg/native` holds the only five C calls: both ends of a connection, where this program is, how much room a drive has, and giving freed memory back.
+- Whether the peer port is open is judged only by peers that connected from outside in the last day. No outside service is asked, and with IPv6 a peer on your own network doesn't count, though it has a public address.
 - When the drive with the download folder isn't connected, the header says so. A folder left behind where the drive was doesn't count as the drive, so the startup drive's room is never shown for it.
 
 ## Phases

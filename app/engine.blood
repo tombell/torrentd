@@ -103,8 +103,9 @@ priv struct Conn {
     torrent: u64 = NONE
     /// The address's place in the torrent's `known`, if we dialled it.
     known: Option<u64> = .None
-    /// Where an accepted connection came from.
+    /// Where an accepted connection came from, and whether that's outside our own network.
     ip: Option<std.sys.IpAddr> = .None
+    outside: bool = false
     peer_id: [u8; 20] = [0; 20]
     /// The peer's slot in the swarm, once `Open`.
     peer: u64 = 0
@@ -251,6 +252,7 @@ priv struct Engine {
     old_nodes: Vec<std.sys.SocketAddr>
     join_at: u64 = 0
     save_nodes_at: u64 = 0
+    reach: Reach = Reach {}
     /// The download folder, its room, and whether a worker is finding that out.
     folder: str
     room: Room = Room {}
@@ -378,7 +380,8 @@ priv fn accept_all(mut e: Engine, hub: Hub, listener: std.os.Fd, now: u64) needs
             close_raw(fd)
             continue
         }
-        e.conns[slot] = Conn { fd, gen, phase: .Greeting, ip, heard_at: now, sent_at: now }
+        let outside = if ip is .Some(peer) && native.own_ip(fd) is .Some(own) { hub.policy.may_reach(peer) && is_outside(peer, own) } else { false }
+        e.conns[slot] = Conn { fd, gen, phase: .Greeting, ip, outside, heard_at: now, sent_at: now }
     }
 }
 
@@ -818,6 +821,7 @@ priv fn greet(mut e: Engine, slot: u64, h: wire.Handshake, now: u64) -> bool nee
     }
     if peers >= 2 * MAX_PEERS { return false }
     if !dialled { shake(mut e, slot, t) }
+    if e.conns[slot].outside && e.conns[slot].ip is .Some(ip) { e.reach.came(ip, now) }
     e.conns[slot].torrent = t
     e.conns[slot].phase = .Open
     e.conns[slot].peer_id = h.peer_id
@@ -1385,6 +1389,8 @@ priv fn on_tick(mut e: Engine, hub: Hub, now: u64) needs { std.sys.Net, std.sys.
         e.choked_at = now
         e.choke_turn += 1
     }
+    let company = for c in e.conns { if c.phase == .Open { break true } } else { false }
+    if company { e.reach.wait(now - e.ticked_at) }
     // A different first each time, so that a limit is shared fairly.
     let first = pick_below(e.conns.len())
     for n in 0..e.conns.len() {
@@ -1486,7 +1492,7 @@ priv fn keep_speed(mut speeds: Vec<u32>, bytes: u64) {
     speeds.push(std.num.min(bytes, std.u32.MAX.to_u64()).to_u32())
 }
 
-priv fn view_of(e: Engine) -> Snapshot {
+priv fn view_of(e: Engine, now: u64) -> Snapshot {
     let out: Vec<TorrentView> = []
     for t in 0..e.torrents.len() {
         let tor = e.torrents[t]
@@ -1510,14 +1516,14 @@ priv fn view_of(e: Engine) -> Snapshot {
             added: tor.added,
         })
     }
-    Snapshot { torrents: out, room: e.room.clone(), dht: e.dht_on, dht_nodes: if e.dht_on { e.node.len() } else { 0 }, max_turn_us: e.max_turn_us }
+    Snapshot { torrents: out, room: e.room.clone(), dht: e.dht_on, dht_nodes: if e.dht_on { e.node.len() } else { 0 }, peer_port: e.port, reach: e.reach.verdict(now), max_turn_us: e.max_turn_us }
 }
 
 /// Publishes the state when it changed, to readers of the hub and to open live-update streams.
 priv fn publish(mut e: Engine, hub: Hub, web: http.ServerHandle, now: u64) needs { http.SseHub } {
     if now - e.published_at < PUBLISH_NS { return }
     e.published_at = now
-    let fresh = view_of(e)
+    let fresh = view_of(e, now)
     let changed = hub.snapshot.with { mut s =>
         let differs = s != fresh
         if differs { s = fresh.clone() }

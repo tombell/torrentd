@@ -3,6 +3,7 @@ namespace native
 
 pub shareable extern service System {
     fn getpeername(fd: i32, @ptr mut addr: [u8], @ptr mut len: [u32]) -> i32 = "getpeername"
+    fn getsockname(fd: i32, @ptr mut addr: [u8], @ptr mut len: [u32]) -> i32 = "getsockname"
     // macOS only. Linux has a link at /proc/self/exe instead.
     fn executable_path(@ptr mut path: [u8], @ptr mut size: [u32]) -> i32 = "_NSGetExecutablePath"
     // macOS only. Linux has `malloc_trim` instead.
@@ -29,6 +30,14 @@ pub fn peer_ip(fd: i32) -> Option<std.sys.IpAddr> needs { System } {
     let addr: [u8; 128] = [0; 128]
     let len: [u32; 1] = [128]
     if System.getpeername(fd, mut addr[0..128], mut len[0..1]) != 0 { return .None }
+    read_sockaddr(addr[0..128], len[0].to_u64())
+}
+
+/// Our own address on the connection of socket `fd`.
+pub fn own_ip(fd: i32) -> Option<std.sys.IpAddr> needs { System } {
+    let addr: [u8; 128] = [0; 128]
+    let len: [u32; 1] = [128]
+    if System.getsockname(fd, mut addr[0..128], mut len[0..1]) != 0 { return .None }
     read_sockaddr(addr[0..128], len[0].to_u64())
 }
 

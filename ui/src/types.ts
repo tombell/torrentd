@@ -36,11 +36,16 @@ export interface Room {
   free: number;
 }
 
+export type Reach = "both" | "v4" | "v6" | "nobody" | "unknown";
+
 export interface Snapshot {
   torrents: Torrent[];
   room: Room;
   dht: boolean;
   dht_nodes: number;
+  peer_port: number;
+  /** How peers from outside reached us in the last day. `nobody` when none did though they had time. */
+  reach: Reach;
 }
 
 export interface FileView {

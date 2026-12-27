@@ -218,6 +218,9 @@ pub struct Snapshot {
     pub dht: bool = false
     /// Nodes of the DHT we know, or 0 when it's off.
     pub dht_nodes: u64 = 0
+    /// The port peers connect to, and what `Reach.verdict` says about it.
+    pub peer_port: u16 = 0
+    pub reach: str = "unknown"
     /// The longest the engine spent on one turn, outside `Poll.wait`.
     pub max_turn_us: u64 = 0
 }

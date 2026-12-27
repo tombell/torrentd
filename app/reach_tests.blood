@@ -1,0 +1,31 @@
+namespace torrentd
+
+const MINUTE: u64 = 60_000_000_000
+
+fn ip(s: str) -> std.sys.IpAddr fails { std.Malformed } { std.sys.IpAddr.parse(s)? }
+
+test "says nobody came only after enough time among peers" {
+    let r = Reach {}
+    assert r.verdict(5000 * MINUTE) == "unknown"
+    r.wait(29 * MINUTE)
+    assert r.verdict(5000 * MINUTE) == "unknown"
+    r.wait(MINUTE)
+    assert r.verdict(5000 * MINUTE) == "nobody"
+}
+
+test "tells IPv4 from IPv6, and forgets after a day" {
+    let r = Reach {}
+    r.wait(60 * MINUTE)
+    r.came(ip("2001:db8::1")?, MINUTE)
+    assert r.verdict(2 * MINUTE) == "v6"
+    r.came(ip("192.0.2.1")?, 700 * MINUTE)
+    assert r.verdict(701 * MINUTE) == "both"
+    assert r.verdict(1500 * MINUTE) == "v4"
+    assert r.verdict(3000 * MINUTE) == "unknown"
+}
+
+test "a machine at home with a public IPv6 address isn't from outside" {
+    assert !is_outside(ip("2001:db8:1:2::5")?, ip("2001:db8:1:2:aaaa::9")?)
+    assert is_outside(ip("2001:db8:1:3::5")?, ip("2001:db8:1:2:aaaa::9")?)
+    assert is_outside(ip("192.0.2.1")?, ip("10.0.0.2")?)
+}

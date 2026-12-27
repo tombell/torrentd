@@ -2,10 +2,12 @@ import { useState } from "preact/hooks";
 
 import { messageOf, putSettings, signOut } from "./api.ts";
 import { Dialog } from "./dialog.tsx";
-import type { Settings } from "./types.ts";
+import { REACH } from "./reach.ts";
+import type { Settings, Snapshot } from "./types.ts";
 
 interface Props {
   settings: Settings;
+  snapshot: Snapshot;
   onClose: () => void;
   onSignedOut: () => void;
   onKeys: () => void;
@@ -17,7 +19,7 @@ const LIMITS = [
   { id: "max_peers", label: "Connection limit", min: 1, max: 2000 },
 ] as const;
 
-export function SettingsDialog({ settings, onClose, onSignedOut, onKeys }: Props) {
+export function SettingsDialog({ settings, snapshot, onClose, onSignedOut, onKeys }: Props) {
   const [next, setNext] = useState(settings);
   const [trackers, setTrackers] = useState(settings.private_trackers.join("\n"));
   const [error, setError] = useState("");
@@ -92,6 +94,15 @@ export function SettingsDialog({ settings, onClose, onSignedOut, onKeys }: Props
           <p class="hint">
             To change it, run <code>torrentd settings folder</code> on the machine it runs on.
           </p>
+          <dl class="pairs">
+            <div id="reach">
+              <dt>Peer port</dt>
+              <dd>
+                <code>{snapshot.peer_port}</code> {REACH[snapshot.reach].short}
+              </dd>
+            </div>
+          </dl>
+          <p class="hint">{REACH[snapshot.reach].long}</p>
           <p class="error" role="alert">
             {error}
           </p>

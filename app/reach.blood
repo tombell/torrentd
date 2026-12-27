@@ -1,0 +1,44 @@
+/// Whether peers can connect to us from outside, judged only by whether any did. Asking a service to
+/// try would tell it about us, and a router's word that it opened a port proves little.
+namespace torrentd
+
+const DAY: u64 = 86_400 * 1_000_000_000
+/// How long to be among peers without one of them dialling us before saying so.
+const PATIENCE_NS: u64 = 1800 * 1_000_000_000
+
+pub struct Reach {
+    /// When a peer last came in, over IPv4 and over IPv6.
+    priv v4_at: Option<u64> = .None
+    priv v6_at: Option<u64> = .None
+    /// How long we've had peers since then.
+    priv waited: u64 = 0
+}
+
+/// Whether `peer` is outside the network that `own`, our end of its connection, is in. With IPv6,
+/// machines at home have public addresses too, and share the first half of them.
+pub fn is_outside(peer: std.sys.IpAddr, own: std.sys.IpAddr) -> bool {
+    match (peer, own) {
+        (.V6(a), .V6(b)) => a.octets()[0..8] != b.octets()[0..8],
+        _ => true,
+    }
+}
+
+/// Someone from outside connected to us and named a torrent we have.
+pub fn Reach.came(mut r: Reach, ip: std.sys.IpAddr, now: u64) {
+    match ip {
+        .V4(_) => r.v4_at = .Some(now),
+        .V6(_) => r.v6_at = .Some(now),
+    }
+    r.waited = 0
+}
+
+/// Another `ns` went by with peers connected.
+pub fn Reach.wait(mut r: Reach, ns: u64) { r.waited += ns }
+
+/// `both`, `v4` or `v6` for how peers reached us in the last day, `nobody` when none did though they
+/// had the time, or `unknown`.
+pub fn Reach.verdict(r: Reach, now: u64) -> str {
+    let v4 = if r.v4_at is .Some(at) { now - at < DAY } else { false }
+    let v6 = if r.v6_at is .Some(at) { now - at < DAY } else { false }
+    if v4 && v6 { "both" } else if v4 { "v4" } else if v6 { "v6" } else if r.waited >= PATIENCE_NS { "nobody" } else { "unknown" }
+}

@@ -225,6 +225,7 @@ function Main({ snapshot, onSignedOut }: { snapshot: Snapshot; onSignedOut: () =
       {open?.what === "settings" && (
         <SettingsDialog
           settings={open.settings}
+          snapshot={snapshot}
           onClose={closed("settings")}
           onSignedOut={onSignedOut}
           onKeys={() => setOpen({ what: "keys" })}
