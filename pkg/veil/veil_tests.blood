@@ -1,0 +1,78 @@
+namespace veil
+
+const RED: [u8; 20] = [7; 20]
+const BLUE: [u8; 20] = [9; 20]
+
+fn seed(n: u8, pad: u64) -> Vec<u8> { [(i * 31 % 251).to_u8() ^ n for i in 0..SEED + pad] }
+
+/// Moves bytes both ways, `step` at a time, until both sides are through.
+fn run(mut a: Exchange, mut a_out: std.bytes.Bytes, mut b: Exchange, step: u64) -> (Link, Link, std.bytes.Bytes) fails { Bad } {
+    let a_in = std.bytes.Bytes.new()
+    let b_in = std.bytes.Bytes.new()
+    let b_out = std.bytes.Bytes.new()
+    let a_end: Option<Link> = .None
+    let b_end: Option<Link> = .None
+    let torrents: [[u8; 20]; 2] = [BLUE, RED]
+    for _ in 0..4000 {
+        let n = std.num.min(step, a_out.len())
+        if n > 0 && b_end is .None {
+            b_in.push_bytes(a_out.view_range(0, n))
+            a_out.consume(n)
+            b_end = b.step(mut b_in, mut b_out, torrents)?
+        }
+        let m = std.num.min(step, b_out.len())
+        if m > 0 && a_end is .None {
+            a_in.push_bytes(b_out.view_range(0, m))
+            b_out.consume(m)
+            a_end = a.step(mut a_in, mut a_out, [])?
+        }
+    }
+    let (.Some(x), .Some(y)) = (move a_end, move b_end) else { fail Bad { why: "didn't finish" } }
+    (x, y, b_in)
+}
+
+test "the cipher and the keys match another implementation" {
+    let key: Vec<u8> = [(i + 1).to_u8() for i in 0..20]
+    let b: [u8; 16] = [0; 16]
+    let c = Cipher.new(key)
+    c.apply(mut b[0..16])
+    assert std.enc.hex_str(b) == "d0ef0c6b23f128219c352c15881d52c1"
+    assert std.enc.hex_str(std.crypto.sha1(power(std.bigint.BigInt.from_u64(2), key))) == "9fa4c50e31ec4635ddb9ef30405e9db341313ed2"
+}
+
+test "two sides agree, however the bytes are cut up, and then understand each other" {
+    let cuts: [(u64, u64); 4] = [(1, 0), (7, 3), (100_000, 512), (97, 131)]
+    for (step, pad) in cuts {
+        let out = std.bytes.Bytes.new()
+        let a = dial(RED, seed(1, pad), std.bytes.Bytes.from_vec(std.bytes.of_str("hello")), mut out)
+        assert out.len() == 96 + pad
+        let b = answer(seed(2, 512 - pad))
+        let (x, y, heard) = run(mut a, mut out, mut b, step)?
+        assert heard.to_str()? == "hello"
+        let said = std.bytes.of_str("the usual protocol")
+        x.writes.apply(mut said.slice_mut(0, said.len()))
+        assert said != std.bytes.of_str("the usual protocol")
+        y.reads.apply(mut said.slice_mut(0, said.len()))
+        assert said == std.bytes.of_str("the usual protocol")
+        y.writes.apply(mut said.slice_mut(0, said.len()))
+        x.reads.apply(mut said.slice_mut(0, said.len()))
+        assert said == std.bytes.of_str("the usual protocol")
+    }
+}
+
+test "a torrent we don't have is refused" {
+    let out = std.bytes.Bytes.new()
+    let a = dial([1; 20], seed(1, 0), std.bytes.Bytes.new(), mut out)
+    let b = answer(seed(2, 0))
+    assert (try run(mut a, mut out, mut b, 50)) is .Err(Bad { why: "unknown torrent" })
+}
+
+test "keys that give the secret away are refused, and so is endless padding" {
+    let out = std.bytes.Bytes.new()
+    let zeros = std.bytes.Bytes.zeroed(96)
+    let b = answer(seed(2, 0))
+    assert (try b.step(mut zeros, mut out, [])) is .Err(_)
+    let noise = std.bytes.Bytes.from_vec(seed(3, 700))
+    let c = answer(seed(2, 0))
+    assert (try c.step(mut noise, mut out, [])) is .Err(Bad { why: "no mark" })
+}

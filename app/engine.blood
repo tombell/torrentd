@@ -112,6 +112,14 @@ priv struct Conn {
     /// The start of a message whose rest hasn't come.
     inbox: std.bytes.Bytes = std.bytes.Bytes.new()
     outbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The exchange that starts an encrypted connection, while it lasts, and then the ciphers for
+    /// what comes and goes. The first `sealed` bytes of `outbox` are already as they'll be sent.
+    exchange: Option<veil.Exchange> = .None
+    reads: veil.Cipher = veil.Cipher.off()
+    writes: veil.Cipher = veil.Cipher.off()
+    sealed: u64 = 0
+    /// Whether the peer sent a handshake.
+    greeted: bool = false
     interested: bool = false
     /// Whether the peer wants our data, and whether we refuse it.
     asking: bool = false
@@ -155,6 +163,9 @@ priv struct Known {
     banned: bool = false
     /// Has everything, so there's no point dialling it once we do too.
     seed: bool = false
+    /// Whether to dial it with encryption next. Each kind of dialling is tried when the other went
+    /// unanswered.
+    veiled: bool = false
     fails: u64 = 0
     next_at: u64 = 0
 }
@@ -324,9 +335,13 @@ priv fn drop_conn(mut e: Engine, slot: u64, failed: bool, now: u64) needs { std.
     if e.conns[slot].known is .Some(k) {
         e.torrents[t].known[k].connected = false
         let informed = e.conns[slot].informed
-        if failed && !informed { e.torrents[t].known[k].fails += 1 }
+        let ignored = failed && e.conns[slot].phase == .Greeting && !e.conns[slot].greeted
+        if ignored { e.torrents[t].known[k].veiled = !e.torrents[t].known[k].veiled }
+        // Straight on with encryption, which counts as the same try.
+        let again = ignored && e.torrents[t].known[k].veiled
+        if failed && !informed && !again { e.torrents[t].known[k].fails += 1 }
         let fails = std.num.min(e.torrents[t].known[k].fails, 6)
-        e.torrents[t].known[k].next_at = now + if informed { 5 * SECOND } else { 30 * SECOND << fails }
+        e.torrents[t].known[k].next_at = now + if again { SECOND } else if informed { 5 * SECOND } else { 30 * SECOND << fails }
     }
     e.conns[slot] = Conn { gen: e.conns[slot].gen % std.u32.MAX + 1 }
 }
@@ -399,10 +414,17 @@ priv fn flush(mut e: Engine, slot: u64, now: u64) -> bool needs { std.sys.Net, s
     let sock = std.os.from_raw(fd)
     defer { let _ = std.os.into_raw(move sock) }
     let had = e.conns[slot].outbox.len() > 0
+    if e.conns[slot].writes.on {
+        let from = e.conns[slot].sealed
+        let to = e.conns[slot].outbox.len()
+        e.conns[slot].writes.apply(mut e.conns[slot].outbox.slice_mut(from, to))
+        e.conns[slot].sealed = to
+    }
     try {
         while e.conns[slot].outbox.len() > 0 {
             let n = std.sys.Net.send_from(sock, e.conns[slot].outbox, 0)?
             e.conns[slot].outbox.consume(n)
+            e.conns[slot].sealed -= std.num.min(n, e.conns[slot].sealed)
             e.conns[slot].sent_at = now
         }
     } catch {
@@ -793,13 +815,42 @@ priv fn is_lower(a: [u8; 20], b: [u8; 20]) -> bool {
     false
 }
 
-/// Our handshake for torrent `t`.
-priv fn shake(mut e: Engine, slot: u64, t: u64) {
-    wire.push_handshake(mut e.conns[slot].outbox, wire.Handshake { info_hash: e.torrents[t].info_hash, peer_id: e.peer_id, extended: true, dht: e.dht_on && e.torrents[t].open })
+/// Writes our handshake for torrent `t`.
+priv fn shake(e: Engine, t: u64, mut out: std.bytes.Bytes) {
+    wire.push_handshake(mut out, wire.Handshake { info_hash: e.torrents[t].info_hash, peer_id: e.peer_id, extended: true, dht: e.dht_on && e.torrents[t].open })
+}
+
+/// Random bytes for an encrypted connection, which also hide how long its first message is.
+priv fn veil_seed() -> Vec<u8> needs { std.sys.Random } fails { std.os.Errno } {
+    std.sys.Random.bytes(veil.SEED + pick_below(513))?
+}
+
+/// Goes on with the exchange that starts an encrypted connection, or begins one when a peer that
+/// dialled us doesn't start with the usual handshake. Answers `false` when the peer must go. What
+/// `scratch` holds afterwards is of the usual protocol, unless the exchange still lasts.
+priv fn unveil(mut e: Engine, slot: u64) -> bool needs { std.sys.Random } {
+    if e.conns[slot].phase != .Greeting || e.conns[slot].reads.on { return true }
+    if e.conns[slot].exchange is .None {
+        if e.conns[slot].known is .Some(_) || (try wire.read_handshake(e.scratch.view_of())) is .Ok(_) { return true }
+        e.conns[slot].exchange = .Some(veil.answer(veil_seed() ?? { return false }))
+    }
+    let torrents: Vec<[u8; 20]> = [e.torrents[t].info_hash for t in 0..e.torrents.len() if is_active(e, t)]
+    let taken: Option<veil.Exchange> = std.mem.replace(mut e.conns[slot].exchange, .None)
+    let .Some(exchange) = move taken else { return false }
+    let end = exchange.step(mut e.scratch, mut e.conns[slot].outbox, torrents) ?? { return false }
+    if move end is .Some(link) {
+        e.conns[slot].sealed = e.conns[slot].outbox.len()
+        e.conns[slot].reads = link.reads
+        e.conns[slot].writes = link.writes
+    } else {
+        e.conns[slot].exchange = .Some(move exchange)
+    }
+    true
 }
 
 /// Takes a peer's handshake, answering it if the peer dialled us. Answers `false` to hang up.
 priv fn greet(mut e: Engine, slot: u64, h: wire.Handshake, now: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    e.conns[slot].greeted = true
     let .Some(t) = find_torrent(e, h.info_hash) else { return false }
     let dialled = e.conns[slot].known is .Some(_)
     if dialled && e.conns[slot].torrent != t { return false }
@@ -820,7 +871,7 @@ priv fn greet(mut e: Engine, slot: u64, h: wire.Handshake, now: u64) -> bool nee
         peers += 1
     }
     if peers >= 2 * MAX_PEERS { return false }
-    if !dialled { shake(mut e, slot, t) }
+    if !dialled { shake(e, t, mut e.conns[slot].outbox) }
     if e.conns[slot].outside && e.conns[slot].ip is .Some(ip) { e.reach.came(ip, now) }
     e.conns[slot].torrent = t
     e.conns[slot].phase = .Open
@@ -840,8 +891,8 @@ priv fn read_inbox(mut e: Engine, hub: Hub, slot: u64, now: u64) -> bool needs {
     let inbox = std.mem.replace(mut e.scratch, std.bytes.Bytes.new())
     let at: u64 = 0
     let ok = try {
-        let ready = true
-        if e.conns[slot].phase == .Greeting {
+        let ready = e.conns[slot].exchange is .None
+        if ready && e.conns[slot].phase == .Greeting {
             if wire.read_handshake(inbox)? is .Some(h) {
                 if !greet(mut e, slot, h, now) { return false }
                 at = wire.HANDSHAKE_LEN
@@ -874,7 +925,22 @@ priv fn is_useless(mut e: Engine, slot: u64) -> bool {
     true
 }
 
-priv fn on_socket(mut e: Engine, hub: Hub, ev: std.sys.PollEvent, now: u64) needs { std.sys.Net, std.sys.Poll } {
+/// Starts talking to a peer that we just reached.
+priv fn say_hello(mut e: Engine, slot: u64) -> bool needs { std.sys.Random } {
+    let t = e.conns[slot].torrent
+    let hello = std.bytes.Bytes.new()
+    shake(e, t, mut hello)
+    let veiled = if e.conns[slot].known is .Some(k) { e.torrents[t].known[k].veiled } else { false }
+    if veiled {
+        let seed = veil_seed() ?? { return false }
+        e.conns[slot].exchange = .Some(veil.dial(e.torrents[t].info_hash, seed, move hello, mut e.conns[slot].outbox))
+    } else {
+        e.conns[slot].outbox.push_bytes(hello.view_of())
+    }
+    true
+}
+
+priv fn on_socket(mut e: Engine, hub: Hub, ev: std.sys.PollEvent, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let slot = ev.token.raw & 0xffff_ffff
     if slot >= e.conns.len() || e.conns[slot].phase == .Free || token_of(slot, e.conns[slot].gen) != ev.token { return }
     e.scratch.clear()
@@ -884,14 +950,15 @@ priv fn on_socket(mut e: Engine, hub: Hub, ev: std.sys.PollEvent, now: u64) need
             std.sys.Net.connect_finish(sock)?
             e.conns[slot].phase = .Greeting
             e.conns[slot].heard_at = now
-            let t = e.conns[slot].torrent
-            shake(mut e, slot, t)
-            true
+            say_hello(mut e, slot)
         } else if ev.readable || ev.hangup {
             let begun = std.mem.replace(mut e.conns[slot].inbox, std.bytes.Bytes.new())
             e.scratch.push_bytes(begun.view_of())
             let n = std.sys.Net.recv_upto(sock, mut e.scratch, READ_MAX)?
-            if n > 0 { e.conns[slot].heard_at = now }
+            // A handshake has to be done in one go, or strangers could hold on to connections.
+            if n > 0 && e.conns[slot].phase == .Open { e.conns[slot].heard_at = now }
+            let to = e.scratch.len()
+            e.conns[slot].reads.apply(mut e.scratch.slice_mut(begun.len(), to))
             n > 0
         } else {
             true
@@ -899,7 +966,7 @@ priv fn on_socket(mut e: Engine, hub: Hub, ev: std.sys.PollEvent, now: u64) need
     } catch { err => err.kind is .WouldBlock }
     let _ = std.os.into_raw(move sock)
     // With nothing read, what the connection keeps stays as it is.
-    let ok = alive && (e.scratch.is_empty() || read_inbox(mut e, hub, slot, now))
+    let ok = alive && (e.scratch.is_empty() || (unveil(mut e, slot) && read_inbox(mut e, hub, slot, now)))
     if ok && e.conns[slot].phase == .Open {
         ask_peer(mut e, slot, now)
         feed_peer(mut e, hub, slot)
@@ -1113,7 +1180,7 @@ priv fn describe_torrent(e: Engine, hash: [u8; 20], ask: u64, now: u64) -> Detai
         let address = if c.ip is .Some(ip) { ip.text() } else if c.known is .Some(k) { e.torrents[t].known[k].addr.ip().text() } else { "" }
         out.peers.push(PeerView {
             address, client: client_name(c.peer_id), has: if out.pieces > 0 { e.torrents[t].swarm.count(c.peer) * 100 / out.pieces } else { 0 },
-            sent: c.queued - std.num.min(c.queued, c.outbox.len()), received: c.received, incoming: c.known is .None,
+            sent: c.queued - std.num.min(c.queued, c.outbox.len()), received: c.received, incoming: c.known is .None, encrypted: c.writes.on,
         })
     }
     out

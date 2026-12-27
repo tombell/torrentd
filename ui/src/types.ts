@@ -70,6 +70,7 @@ export interface PeerView {
   sent: number;
   received: number;
   incoming: boolean;
+  encrypted: boolean;
 }
 
 export interface Detail {

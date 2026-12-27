@@ -55,6 +55,7 @@ Choices worth knowing:
 - A link that gives no such hint is looked up in the DHT before anyone can know it's private. Once the details show that it is, it's refused and leaves the DHT. For private trackers, prefer the torrent file.
 - Up to four peers at a time send a magnet link's details, each all of them, so a wrong copy names its sender.
 - Trackers and peers on private networks are refused, so a torrent file can't make torrentd call services on your network. Each tracker name is resolved once, checked, and connected to at that exact address.
+- Peers may connect encrypted. torrentd dials in the clear first, and again with encryption when a peer doesn't answer, as some accept nothing else. This gets past simple filters but isn't privacy: the method (RC4, and keys without any proof of who sent them) is the one every client has, and is weak.
 - When a piece fails its check, the bad copy is kept until a good one arrives. Comparing them shows which peer sent bad blocks, so honest peers are never banned with it.
 - A plain struct shared between threads must not be marked `linear`: that stops it being `Shareable`. Its linear fields already make it impossible to drop.
 - Pieces are fetched and checked whole, so a skipped file can still appear on disk when it shares a piece with a wanted one. It holds only that part, though its size may read as the full one. Skipping a file never deletes anything.
@@ -80,8 +81,10 @@ Choices worth knowing:
 | 5 | Web UI | Done |
 | 6 | Magnets, DHT (IPv4), peer exchange | Done |
 | 7 | Hardening: a week with 50 torrents | Not finished: the longest run is 35 minutes, at 49 to 72 MB of memory |
+| 8 | Telling whether peers can connect from outside | Done |
+| 9 | Encrypted connections | Done |
 
-Later: Linux, uTP, port mapping, local discovery, protocol encryption, BitTorrent v2.
+Later: Linux, uTP, port mapping, local discovery, BitTorrent v2.
 
 ## Development
 
@@ -114,6 +117,7 @@ sh ../scripts/embed.sh                               # builds it into app/assets
 | `pkg/tracker` | HTTP and UDP tracker messages |
 | `pkg/swarm` | Which blocks to ask which peer for, and who may download from us |
 | `pkg/extend` | Extension messages: a torrent's details, and peer exchange |
+| `pkg/veil` | Encrypted connections, without the sockets |
 | `pkg/dht` | A DHT node, without the sockets |
 | `pkg/native` | C calls |
 | `ui` | The web UI, in Preact and TypeScript, built with Vite |

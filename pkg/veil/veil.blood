@@ -1,0 +1,284 @@
+/// Message stream encryption, which hides the peer protocol from simple filters. Some clients accept
+/// nothing else. It keeps nobody from learning what is shared: whoever knows the torrent's hash can
+/// put themselves in the middle, and RC4 is weak. So it's for reaching peers, not for privacy.
+namespace veil
+
+/// A peer that isn't speaking the protocol, or that offers nothing we know.
+@derive(std.Eq, std.Show)
+pub struct Bad { pub why: str }
+
+const KEY: u64 = 96
+const MAX_PAD: u64 = 512
+const MARK: u64 = 8
+/// What a peer may send along with its half of the exchange. A handshake takes 68 bytes.
+const MAX_FIRST: u64 = 8192
+const PLAIN: u32 = 1
+const RC4: u32 = 2
+/// Random bytes an exchange needs. More of them, up to 512, blur the length of its first message.
+pub const SEED: u64 = 20
+const PRIME: str = "ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74020bbea63b139b22514a08798e3404ddef9519b3cd3a431b302b0a6df25f14374fe1356d6d51c245e485b576625e7ec6f44c42e9a63a36210000000000090563"
+
+/// An RC4 stream, past the 1024 bytes that the protocol skips. Until made from a key, it's off and
+/// changes nothing.
+pub struct Cipher {
+    pub on: bool = false
+    priv s: [u8; 256] = [0; 256]
+    priv i: u64 = 0
+    priv j: u64 = 0
+}
+
+/// One that changes nothing.
+pub fn Cipher.off() -> Cipher { Cipher {} }
+
+pub fn Cipher.new(key: [u8]) -> Cipher requires key.len > 0 {
+    let s: [u8; 256] = [0; 256]
+    for i in 0..256 { s[i] = i.to_u8() }
+    let j: u64 = 0
+    for i in 0..256 {
+        j = (j + s[i].to_u64() + key[i % key.len()].to_u64()) & 255
+        let t = s[i]
+        s[i] = s[j]
+        s[j] = t
+    }
+    let c = Cipher { on: true, s }
+    let skipped: [u8; 1024] = [0; 1024]
+    c.apply(mut skipped[0..1024])
+    c
+}
+
+/// Encrypts or decrypts `b`, which are the next bytes of the stream.
+pub fn Cipher.apply(mut c: Cipher, mut b: [u8]) {
+    if !c.on { return }
+    let i = c.i
+    let j = c.j
+    for elem in mut b {
+        i = (i + 1) & 255
+        let x = c.s[i]
+        j = (j + x.to_u64()) & 255
+        let y = c.s[j]
+        c.s[i] = y
+        c.s[j] = x
+        elem = elem ^ c.s[(x.to_u64() + y.to_u64()) & 255]
+    }
+    c.i = i
+    c.j = j
+}
+
+fn number(b: [u8]) -> std.bigint.BigInt { std.bigint.BigInt.parse_radix(std.enc.hex_str(b), 16) ?? std.bigint.BigInt.zero() }
+
+/// `base` to the power of the big-endian `exponent`, modulo the prime.
+fn power(base: std.bigint.BigInt, exponent: [u8]) -> [u8; 96] {
+    let prime = std.bigint.BigInt.parse_radix(PRIME, 16) ?? std.bigint.BigInt.one()
+    let n = std.bigint.BigInt.one()
+    for byte in exponent {
+        for bit in 0..8 {
+            n = n.mul(n).rem(prime) ?? n
+            if (byte >> (7 - bit).to_u8()) & 1 == 1 { n = n.mul(base).rem(prime) ?? n }
+        }
+    }
+    let hex = n.to_str_radix(16)
+    let out: [u8; 96] = [0; 96]
+    for i in 0..hex.len() {
+        let c = hex.byte(hex.len() - 1 - i)
+        let v = if c <= '9' { c - '0' } else { c - 'a' + 10 }
+        out[95 - i / 2] = out[95 - i / 2] | (v << (4 * (i % 2)).to_u8())
+    }
+    out
+}
+
+fn hash(what: str, a: [u8], b: [u8]) -> [u8; 20] {
+    let all = std.bytes.Bytes.with_capacity(what.len() + a.len() + b.len())
+    all.push_str(what)
+    all.push_bytes(a)
+    all.push_bytes(b)
+    std.crypto.sha1(all.view_of())
+}
+
+/// Where `what` starts in `b`, if it does by `last`.
+fn find(b: [u8], what: [u8], last: u64) -> Option<u64> {
+    if b.len() < what.len() { return .None }
+    for at in 0..std.num.min(last, b.len() - what.len()) + 1 { if b[at..at + what.len()] == what { return .Some(at) } }
+    .None
+}
+
+@derive(Copy, std.Eq)
+priv enum Stage { Key, Mark, Head, Pad, FirstLen, First }
+
+/// How a connection goes on after the exchange: in the clear when the ciphers are off.
+pub struct Link {
+    pub reads: Cipher
+    pub writes: Cipher
+}
+
+/// The exchange that comes before the usual handshake.
+pub struct Exchange {
+    priv dialled: bool
+    priv exponent: Vec<u8>
+    /// The random bytes after our key.
+    priv pad: Vec<u8>
+    priv stage: Stage = .Key
+    /// The torrent, and our first message for it, when we dialled.
+    priv torrent: [u8; 20] = [0; 20]
+    priv first: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv shared: [u8; 96] = [0; 96]
+    priv reads: Cipher = Cipher {}
+    priv writes: Cipher = Cipher {}
+    /// What to look for in the other side's bytes, as its padding before that has no length.
+    priv mark: Vec<u8> = []
+    priv method: u32 = 0
+    /// How many bytes come next.
+    priv size: u64 = 0
+}
+
+/// Starts an exchange with a peer we dialled, by writing our key to `out`. `first` goes with it as
+/// soon as it can.
+pub fn dial(torrent: [u8; 20], seed: [u8], move first: std.bytes.Bytes, mut out: std.bytes.Bytes) -> Exchange requires seed.len >= SEED {
+    let x = Exchange { dialled: true, exponent: seed[0..SEED].to_vec(), pad: seed[SEED..seed.len()].to_vec(), torrent, first }
+    x.offer(mut out)
+    x
+}
+
+/// Starts an exchange with a peer that dialled us.
+pub fn answer(seed: [u8]) -> Exchange requires seed.len >= SEED {
+    Exchange { dialled: false, exponent: seed[0..SEED].to_vec(), pad: seed[SEED..seed.len()].to_vec() }
+}
+
+priv fn Exchange.offer(x: Exchange, mut out: std.bytes.Bytes) {
+    let key = power(std.bigint.BigInt.from_u64(2), x.exponent)
+    out.push_bytes(key)
+    out.push_bytes(x.pad)
+}
+
+priv fn Exchange.set_ciphers(mut x: Exchange, torrent: [u8; 20]) {
+    let a = Cipher.new(hash("keyA", x.shared, torrent))
+    let b = Cipher.new(hash("keyB", x.shared, torrent))
+    if x.dialled {
+        x.writes = a
+        x.reads = b
+    } else {
+        x.writes = b
+        x.reads = a
+    }
+}
+
+/// Encrypts `b` onto `out`.
+priv fn Exchange.write(mut x: Exchange, move b: std.bytes.Bytes, mut out: std.bytes.Bytes) {
+    let n = b.len()
+    x.writes.apply(mut b.slice_mut(0, n))
+    out.push_bytes(b.view_of())
+}
+
+/// Takes the next `n` bytes of `input`, decrypted, or `None` until all of them have come.
+priv fn Exchange.read(mut x: Exchange, mut input: std.bytes.Bytes, n: u64) -> Option<Vec<u8>> {
+    if input.len() < n { return .None }
+    x.reads.apply(mut input.slice_mut(0, n))
+    let got = input.view_range(0, n).to_vec()
+    input.consume(n)
+    .Some(got)
+}
+
+/// Takes what has come so far from `input`, and writes answers to `out`. Once the exchange is over,
+/// answers how to go on, and leaves in `input` what has come of the usual protocol, decrypted.
+/// `torrents` are those a peer that dialled us may name.
+pub fn Exchange.step(mut x: Exchange, mut input: std.bytes.Bytes, mut out: std.bytes.Bytes, torrents: [[u8; 20]]) -> Option<Link> fails { Bad } {
+    while true {
+        match x.stage {
+            .Key => {
+                if input.len() < KEY { return .None }
+                let theirs = number(input.view_range(0, KEY))
+                // These would make the shared secret known to anyone.
+                if theirs <= std.bigint.BigInt.one() { fail Bad { why: "weak key" } }
+                x.shared = power(theirs, x.exponent)
+                input.consume(KEY)
+                if x.dialled {
+                    let names = hash("req2", x.torrent, [])
+                    let blind = hash("req3", x.shared, [])
+                    for i in 0..20 { names[i] = names[i] ^ blind[i] }
+                    out.push_bytes(hash("req1", x.shared, []))
+                    out.push_bytes(names)
+                    x.set_ciphers(x.torrent)
+                    let head = std.bytes.Bytes.zeroed(MARK)
+                    head.push_u32_be(PLAIN | RC4)
+                    head.push_u16_be(0)
+                    head.push_u16_be(x.first.len().to_u16())
+                    head.push_bytes(x.first.view_of())
+                    x.write(move head, mut out)
+                    // Their mark is zeros too, so this is what it looks like.
+                    let mark: [u8; 8] = [0; 8]
+                    x.reads.apply(mut mark[0..8])
+                    x.mark = mark[0..8].to_vec()
+                } else {
+                    x.offer(mut out)
+                    x.mark = hash("req1", x.shared, [])[0..20].to_vec()
+                }
+                x.stage = .Mark
+            },
+            .Mark => {
+                let .Some(at) = find(input.view_of(), x.mark, MAX_PAD) else {
+                    if input.len() >= MAX_PAD + x.mark.len() { fail Bad { why: "no mark" } }
+                    return .None
+                }
+                if !x.dialled {
+                    if input.len() < at + 40 { return .None }
+                    let blind = hash("req3", x.shared, [])
+                    let names: [u8; 20] = [0; 20]
+                    for i in 0..20 { names[i] = input.byte(at + 20 + i) ^ blind[i] }
+                    let named = for t in torrents { if hash("req2", t, []) == names { break t } } else { fail Bad { why: "unknown torrent" } }
+                    x.set_ciphers(named)
+                    input.consume(20)
+                }
+                input.consume(at + x.mark.len())
+                x.stage = .Head
+            },
+            .Head => {
+                // When we dialled, finding the mark already took it from the stream.
+                let skip = if x.dialled { 0 } else { MARK }
+                let .Some(b) = x.read(mut input, skip + 6) else { return .None }
+                for i in 0..skip { if b[i] != 0 { fail Bad { why: "wrong mark" } } }
+                let offer = b[skip + 3].to_u32()
+                x.method = if x.dialled { offer } else if offer & RC4 != 0 { RC4 } else { offer & PLAIN }
+                if x.method != RC4 && x.method != PLAIN { fail Bad { why: "no method we know" } }
+                x.size = (b[skip + 4].to_u64() << 8) | b[skip + 5].to_u64()
+                if x.size > MAX_PAD { fail Bad { why: "too much padding" } }
+                x.stage = .Pad
+            },
+            .Pad => {
+                if x.read(mut input, x.size) is .None { return .None }
+                if x.dialled { return .Some(x.finish(mut input, [])) }
+                let head = std.bytes.Bytes.zeroed(MARK)
+                head.push_u32_be(x.method)
+                head.push_u16_be(0)
+                x.write(move head, mut out)
+                x.stage = .FirstLen
+            },
+            .FirstLen => {
+                let .Some(b) = x.read(mut input, 2) else { return .None }
+                x.size = (b[0].to_u64() << 8) | b[1].to_u64()
+                if x.size > MAX_FIRST { fail Bad { why: "first message too long" } }
+                x.stage = .First
+            },
+            .First => {
+                let .Some(first) = x.read(mut input, x.size) else { return .None }
+                return .Some(x.finish(mut input, first))
+            },
+        }
+    }
+    .None
+}
+
+/// Puts `first` before the rest of `input`, which is of the usual protocol.
+priv fn Exchange.finish(mut x: Exchange, mut input: std.bytes.Bytes, first: [u8]) -> Link {
+    if x.method == PLAIN {
+        x.reads = Cipher {}
+        x.writes = Cipher {}
+    }
+    let n = input.len()
+    x.reads.apply(mut input.slice_mut(0, n))
+    if !first.is_empty() {
+        let all = std.bytes.Bytes.with_capacity(first.len() + n)
+        all.push_bytes(first)
+        all.push_bytes(input.view_of())
+        input = move all
+    }
+    Link { reads: std.mem.replace(mut x.reads, Cipher {}), writes: std.mem.replace(mut x.writes, Cipher {}) }
+}

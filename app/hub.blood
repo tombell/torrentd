@@ -146,6 +146,7 @@ pub struct PeerView {
     pub sent: u64
     pub received: u64
     pub incoming: bool
+    pub encrypted: bool
 }
 
 /// One torrent, closely.

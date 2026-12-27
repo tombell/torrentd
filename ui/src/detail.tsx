@@ -61,19 +61,25 @@ function Files({ files, draft, onDraft, onSave }: FilesProps) {
 function Peers({ peers }: { peers: PeerView[] }) {
   if (!peers.length) return <p class="hint">No peers connected.</p>;
   return (
-    <ul id="peers">
-      {peers.map((p, i) => (
-        // Two peers may share an address.
-        // oxlint-disable-next-line react/no-array-index-key
-        <li key={`${p.address} ${i}`}>
-          <span>{p.address}</span>
-          <span>{p.client}</span>
-          <span class="numbers">
-            has {p.has}%, received {size(p.received)}, sent {size(p.sent)}
-          </span>
-        </li>
-      ))}
-    </ul>
+    <>
+      <ul id="peers">
+        {peers.map((p, i) => (
+          // Two peers may share an address.
+          // oxlint-disable-next-line react/no-array-index-key
+          <li key={`${p.address} ${i}`}>
+            <span>{p.address}</span>
+            <span>{p.client}</span>
+            <span class="numbers">
+              has {p.has}%, received {size(p.received)}, sent {size(p.sent)}
+              {p.encrypted && ", encrypted"}
+            </span>
+          </li>
+        ))}
+      </ul>
+      {peers.some((p) => p.encrypted) && (
+        <p class="hint">Encryption gets past simple filters. It doesn't hide what you share.</p>
+      )}
+    </>
   );
 }
 
