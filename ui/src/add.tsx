@@ -70,10 +70,10 @@ export function AddDialog({ offer, onChange, onClose }: Props) {
             />
             <span id="picked">
               {offer.files.map((f) => f.name).join(", ") ||
-                "Choose .torrent files, or drop them anywhere on the page"}
+                "Choose .torrent files, or drop them on the page"}
             </span>
           </label>
-          <label for="links">Or magnet links, one per line</label>
+          <label for="links">Magnet links, one per line</label>
           <textarea
             id="links"
             rows={3}
@@ -84,11 +84,11 @@ export function AddDialog({ offer, onChange, onClose }: Props) {
             onInput={(e) => onChange({ ...offer, links: e.currentTarget.value })}
           />
           <label for="folder">
-            Folder inside <span id="base">{base}</span>
+            Subfolder of <code id="base">{base}</code>
           </label>
           <input
             id="folder"
-            placeholder="Leave empty for the folder itself"
+            placeholder="Optional"
             autocapitalize="off"
             spellcheck={false}
             value={folder}
@@ -101,7 +101,7 @@ export function AddDialog({ offer, onChange, onClose }: Props) {
               checked={paused}
               onChange={(e) => setPaused(e.currentTarget.checked)}
             />{" "}
-            Don't start yet
+            Add paused
           </label>
           <ul class="error" id="add-error" role="alert">
             {errors.map((e) => (

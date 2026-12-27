@@ -37,14 +37,15 @@ export function countGroups(torrents: Torrent[]): Record<Group, number> {
   return counts;
 }
 
-/** The columns, and whether each starts from the top end when first sorted by. */
+/** The columns, whether each starts from the top end when first sorted by, and what the two orders
+ * are called where there are no column headings: upwards, then downwards. */
 export const SORTS = [
-  { id: "name", label: "Name", down: false },
-  { id: "progress", label: "Status", down: false },
-  { id: "size", label: "Size", down: true },
-  { id: "down", label: "Down", down: true },
-  { id: "up", label: "Up", down: true },
-  { id: "added", label: "Added", down: true },
+  { id: "name", label: "Name", down: false, orders: ["Name, A to Z", "Name, Z to A"] },
+  { id: "progress", label: "Status", down: false, orders: ["Least complete", "Most complete"] },
+  { id: "size", label: "Size", down: true, orders: ["Smallest", "Largest"] },
+  { id: "down", label: "Down", down: true, orders: ["Slowest download", "Fastest download"] },
+  { id: "up", label: "Up", down: true, orders: ["Slowest upload", "Fastest upload"] },
+  { id: "added", label: "Added", down: true, orders: ["Oldest", "Newest"] },
 ] as const;
 export type SortId = (typeof SORTS)[number]["id"];
 export interface Sort {

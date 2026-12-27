@@ -52,14 +52,14 @@ export function RemoveDialog({ torrents, here, onClose }: Props) {
               checked={data}
               onChange={(e) => setData(e.currentTarget.checked)}
             />{" "}
-            Delete {one ? "its" : "their"} downloaded files too
+            Also delete the downloaded files
           </label>
           <p class="error" role="alert">
             {error}
           </p>
           <footer>
             <button type="button" data-close onClick={close}>
-              Keep {one ? "it" : "them"}
+              Cancel
             </button>
             <button class="danger" id="remove-go">
               Remove

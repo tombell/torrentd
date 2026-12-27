@@ -111,10 +111,10 @@ function Tools(p: ToolsProps) {
             p.onSort({ id: id as SortId, down: down === "true" });
           }}
         >
-          {SORTS.flatMap(({ id, label, down }) =>
+          {SORTS.flatMap(({ id, orders, down }) =>
             [down, !down].map((d) => (
               <option key={`${id} ${d}`} value={`${id} ${d}`}>
-                {label} {d ? "↓" : "↑"}
+                {orders[d ? 1 : 0]}
               </option>
             )),
           )}
@@ -199,8 +199,8 @@ export function List(p: Props) {
         {shown.length === 0 && (
           <p id="empty">
             {p.torrents.length
-              ? "No torrent matches."
-              : "No torrents yet. Drop a .torrent file or paste a magnet link anywhere on this page to add one."}
+              ? "No torrents match."
+              : "No torrents yet. To add one, drop a .torrent file or paste a magnet link on this page."}
           </p>
         )}
       </div>

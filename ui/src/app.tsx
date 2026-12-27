@@ -230,7 +230,7 @@ export function App() {
     <div id="app">
       {offline && (
         <p id="offline" role="status">
-          Lost the connection to torrentd. Trying again.
+          Lost the connection to torrentd. Reconnecting.
         </p>
       )}
       {snapshot && <Main snapshot={snapshot} onSignedOut={signedOut} />}

@@ -3,15 +3,15 @@ import { useEffect, useLayoutEffect, useRef } from "preact/hooks";
 import { Dialog } from "./dialog.tsx";
 
 const HELP = [
-  ["↑ ↓", "Move through the list"],
+  ["Up, Down", "Move through the list"],
   ["Enter", "Show details"],
   ["Space", "Select"],
-  ["Ctrl or ⌘ A", "Select all"],
+  ["Ctrl+A or ⌘A", "Select all"],
   ["P", "Pause or start"],
   ["Delete", "Remove"],
   ["N", "Add torrents"],
   ["/", "Filter by name"],
-  ["Esc", "Clear the selection, or close the details"],
+  ["Esc", "Clear the selection or close the details"],
 ] as const;
 
 /** Runs the action of a key pressed anywhere but in a field or a dialog. */

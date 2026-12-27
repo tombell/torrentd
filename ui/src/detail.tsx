@@ -1,4 +1,3 @@
-import type { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 
 import { act, messageOf } from "./api.ts";
@@ -25,7 +24,7 @@ const MAX_FILES = 500;
 const MAX_SPEEDS = 120;
 
 function Files({ files }: { files: FileView[] }) {
-  if (!files.length) return <p class="hint">Not known yet.</p>;
+  if (!files.length) return <p class="hint">No peer has sent the file list yet.</p>;
   return (
     <ul id="files">
       {files.slice(0, MAX_FILES).map((f) => (
@@ -44,7 +43,7 @@ function Files({ files }: { files: FileView[] }) {
 }
 
 function Peers({ peers }: { peers: PeerView[] }) {
-  if (!peers.length) return <p class="hint">Not connected to anyone.</p>;
+  if (!peers.length) return <p class="hint">No peers connected.</p>;
   return (
     <ul id="peers">
       {peers.map((p, i) => (
@@ -73,7 +72,7 @@ function Trackers({ t, d }: { t: Torrent; d: Details }) {
           // oxlint-disable-next-line react/no-array-index-key
           <li key={`${host} ${i}`}>
             <span>{host}</span>
-            <span class="numbers">{used && active ? `asked again in ${soon(d.ask_in)}` : ""}</span>
+            <span class="numbers">{used && active ? `next request in ${soon(d.ask_in)}` : ""}</span>
             {used && t.tracker && t.tracker !== "none" && <span class="hint">{t.tracker}</span>}
           </li>
         );
@@ -81,20 +80,23 @@ function Trackers({ t, d }: { t: Torrent; d: Details }) {
       <li>
         <span>DHT and peer exchange</span>
         <span class="numbers">
-          {d.dht ? "in use" : d.private ? "never, as this torrent is private" : "off"}
+          {d.dht ? "on" : d.private ? "off, this torrent is private" : "off"}
         </span>
       </li>
     </ul>
   );
 }
 
+/** Facts whose every character counts. */
+const EXACT = ["Folder", "Hash"];
+
 function Facts({ t, d }: { t: Torrent; d: Details }) {
-  const facts: [string, ComponentChildren][] = [
+  const facts: [string, string][] = [
     ["Size", isLink(t) ? "Not known yet" : size(t.total)],
     ["Downloaded", size(t.downloaded)],
     ["Uploaded", joined(size(t.uploaded), !isLink(t) && `ratio ${ratio(t)}`)],
     ["Folder", d.folder],
-    ["Privacy", d.private ? "Private: peers come from its tracker only" : "Public"],
+    ["Privacy", d.private ? "Private" : "Public"],
     ["Hash", t.hash],
   ];
   if (t.added) facts.splice(3, 0, ["Added", new Date(t.added * 1000).toLocaleString()]);
@@ -103,7 +105,7 @@ function Facts({ t, d }: { t: Torrent; d: Details }) {
       {facts.map(([name, value]) => (
         <div key={name}>
           <dt>{name}</dt>
-          <dd>{value}</dd>
+          <dd>{EXACT.includes(name) ? <code>{value}</code> : value}</dd>
         </div>
       ))}
     </dl>
@@ -120,11 +122,10 @@ function CopyLink({ link }: { link: string }) {
   return (
     <button
       id="copy"
+      class="plain"
       disabled={!link}
       title={
-        link
-          ? "A magnet link, to share this torrent by"
-          : "A private torrent can't be shared by a link"
+        link ? "Copy a magnet link for this torrent" : "Private torrents have no link to share"
       }
       onClick={async () => setSaid((await copy(link)) ? "Copied" : "Can't copy")}
     >
@@ -161,13 +162,13 @@ export function Detail({ t, takeFocus, onBack, onRemove }: Props) {
   const gone = t.state === "removing";
   const link = isLink(t);
   const legend = link
-    ? "Peers are asked what this link holds. The download starts once one of them answers."
+    ? "torrentd is asking peers for this torrent's details. The download starts when one of them sends them."
     : d
       ? `${d.held.toLocaleString()} of ${d.pieces.toLocaleString()} pieces, ${size(d.piece_len)} each`
       : "";
   return (
     <article id="one" class={t.state}>
-      <button id="back" onClick={onBack}>
+      <button id="back" class="plain" onClick={onBack}>
         Close
       </button>
       <h2 id="name" ref={name} tabindex={-1}>
@@ -183,11 +184,11 @@ export function Detail({ t, takeFocus, onBack, onRemove }: Props) {
         <button id="toggle" disabled={gone} onClick={() => run(isStopped(t) ? "start" : "pause")}>
           {t.state === "failed" ? "Try again" : isStopped(t) ? "Start" : "Pause"}
         </button>
-        <button id="recheck" disabled={gone || link} onClick={() => run("recheck")}>
+        <button id="recheck" class="plain" disabled={gone || link} onClick={() => run("recheck")}>
           Check files
         </button>
         <CopyLink link={d?.magnet ?? ""} />
-        <button id="open-remove" disabled={gone} onClick={onRemove}>
+        <button id="open-remove" class="plain" disabled={gone} onClick={onRemove}>
           Remove
         </button>
       </div>

@@ -12,9 +12,9 @@ interface Props {
 }
 
 const LIMITS = [
-  { id: "max_down", label: "Download limit, KiB/s", min: 0, max: 1_000_000_000 },
-  { id: "max_up", label: "Upload limit, KiB/s", min: 0, max: 1_000_000_000 },
-  { id: "max_peers", label: "Most connections", min: 1, max: 2000 },
+  { id: "max_down", label: "Download limit", min: 0, max: 1_000_000_000 },
+  { id: "max_up", label: "Upload limit", min: 0, max: 1_000_000_000 },
+  { id: "max_peers", label: "Connection limit", min: 1, max: 2000 },
 ] as const;
 
 export function SettingsDialog({ settings, onClose, onSignedOut, onKeys }: Props) {
@@ -42,22 +42,24 @@ export function SettingsDialog({ settings, onClose, onSignedOut, onKeys }: Props
     <Dialog id="settings" title="Settings" onClose={onClose} onSubmit={submit}>
       {(close) => (
         <>
-          {LIMITS.map(({ id, label, min, max }) => (
-            <div class="field" key={id}>
-              <label for={id}>{label}</label>
-              <input
-                id={id}
-                type="number"
-                min={min}
-                max={max}
-                required
-                value={next[id]}
-                onInput={(e) => setNext({ ...next, [id]: e.currentTarget.valueAsNumber || 0 })}
-              />
-              {id === "max_up" && <p class="hint">0 means no limit.</p>}
-            </div>
-          ))}
-          <label for="private_trackers">Private trackers allowed, one host per line</label>
+          <div class="fields">
+            {LIMITS.map(({ id, label, min, max }) => (
+              <div class="field" key={id}>
+                <label for={id}>{label}</label>
+                <input
+                  id={id}
+                  type="number"
+                  min={min}
+                  max={max}
+                  required
+                  value={next[id]}
+                  onInput={(e) => setNext({ ...next, [id]: e.currentTarget.valueAsNumber || 0 })}
+                />
+              </div>
+            ))}
+            <p class="hint">Speeds are in KiB/s. 0 means no limit.</p>
+          </div>
+          <label for="private_trackers">Allowed private trackers, one host per line</label>
           <textarea
             id="private_trackers"
             rows={3}
@@ -67,19 +69,29 @@ export function SettingsDialog({ settings, onClose, onSignedOut, onKeys }: Props
             onInput={(e) => setTrackers(e.currentTarget.value)}
           />
           <p class="hint">Only add a tracker that accepts torrentd. Others may ban your account.</p>
+          <dl class="pairs" id="fixed">
+            <div>
+              <dt>Folder</dt>
+              <dd>
+                <code>{settings.folder}</code>
+              </dd>
+            </div>
+            <div>
+              <dt>DHT</dt>
+              <dd>{settings.dht ? "On, for public torrents" : "Off"}</dd>
+            </div>
+          </dl>
           <p class="hint">
-            Downloads go to {settings.folder}. The DHT, which finds peers for public torrents, is{" "}
-            {settings.dht ? "on" : "off"}. Change these with torrentd settings folder and torrentd
-            settings dht, on the machine itself.
+            To change these two, run <code>torrentd settings</code> on the machine it runs on.
           </p>
           <p class="error" role="alert">
             {error}
           </p>
           <footer>
-            <button type="button" id="logout" onClick={leave}>
+            <button type="button" id="logout" class="plain" onClick={leave}>
               Sign out
             </button>
-            <button type="button" id="open-keys" onClick={onKeys}>
+            <button type="button" id="open-keys" class="plain" onClick={onKeys}>
               Shortcuts
             </button>
             <span />
